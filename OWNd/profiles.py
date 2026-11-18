@@ -129,7 +129,7 @@ class GatewayProfile:
     # Serial baud rate for direct UART/USB interfaces (default_port == 0), e.g.
     # 115200 bps 8N1 on L4686SDK or 19200 bps 8N1 on 3578; None for TCP/IP Ethernet gateways.
     default_baudrate: int | None = field(default=None, kw_only=True)
-    command_session_idle_timeout: float | None = field(default=15.0, kw_only=True)
+    command_session_idle_timeout: float | None = field(default=None, kw_only=True)
     # True when WHO 2 UP/DOWN (*2*1/*2*2) emits a pre-move STOP (12 0A / *2*0*)
     # before the move command; False when the firmware sends only the move frame.
     emits_cover_pre_move_stop: bool | None = field(default=None, kw_only=True)
