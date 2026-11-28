@@ -386,6 +386,8 @@ def test_p1_10_bticino_3488_profile(name: str) -> None:
     assert profile.supports_who(WHO_LOAD_CONTROL) is False
     assert profile.supports_who(WHO_SOUND) is False
     assert profile.supports_who(WHO_SCENARIO) is False
+    assert profile.max_command_sessions == 2
+    assert profile.default_command_sessions == 1
 
 
 def test_p1_10_bticino_3488_who1013_model_128() -> None:

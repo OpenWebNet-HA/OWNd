@@ -817,11 +817,17 @@ class Bticino3488Profile(GatewayProfile):
     - Authentication: HMAC-SHA256 verified on live hardware (fw ``3.2.5``,
       ``*98*2##`` handshake, ``ForceHMAC=1`` in ``findings/3488/README.md:61``);
       live WHO 22 routing remains unmeasured (``audio_measured=False``).
+    - Command sessions: a live 3488 (fw ``3.2.5``) answered concurrent
+      ``*#13**15##`` / ``*#13**16##`` reads on two command sessions alongside an
+      open event session (2026-11-28), and ``openserver`` declares
+      ``MaxClient=50`` (``findings/3488/README.md:61``). Up to two command
+      sessions are allowed; one stays the default.
     """
 
     def __init__(self) -> None:
         super().__init__(
             model_name="3488",
+            max_command_sessions=2,
             supports_hmac=True,
             auth_measured=True,
             audio_measured=False,
