@@ -848,8 +848,12 @@ async def test_test_connection_negotiation_error_does_not_arm_hold() -> None:
 @pytest.mark.asyncio
 async def test_same_target_explicit_connect_keeps_refusal_hold_while_in_flight() -> None:
     """An explicit ``connect()`` for the same refused target keeps the hold active while
-    negotiating so concurrent ``send()`` calls do not open extra connections, and lifts
-    the hold once negotiation succeeds.
+    it is opening the TCP connection, so concurrent ``send()`` calls do not open extra
+    connections, and lifts the hold once negotiation succeeds.
+
+    The ``connect()`` is held inside ``open_connection`` before the streams are assigned;
+    once streams are assigned, ``connect()`` negotiates with them and that window is not
+    covered here.
     """
     session = make_session()
     in_flight = asyncio.Event()
@@ -919,6 +923,7 @@ async def test_send_raises_fatal_negotiation_error_when_concurrent_connect_clear
         assert exc_info.value.reason == "password_error"
 
 
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.asyncio
 async def test_event_session_and_tcp_transport_guard_non_mapping_connect_results() -> None:
     """``OWNEventSession`` and ``AsyncTcpTransport`` guard non-Mapping ``connect()`` results
