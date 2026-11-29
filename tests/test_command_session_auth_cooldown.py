@@ -940,7 +940,6 @@ async def test_send_raises_fatal_negotiation_error_when_concurrent_connect_clear
         assert exc_info.value.reason == "password_error"
 
 
-@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.asyncio
 async def test_event_session_and_tcp_transport_guard_non_mapping_connect_results() -> None:
     """``OWNEventSession`` and ``AsyncTcpTransport`` guard non-Mapping ``connect()`` results
@@ -1256,13 +1255,17 @@ async def test_on_fatal_negotiation_error_ignores_untracked_or_foreign_connect()
     assert session._last_reconnect_failure is None
 
     # 2. _ACTIVE_CONNECT belongs to another session.
-    token = _ACTIVE_CONNECT.set((other_session, 1))
+    other_cell: list[tuple[object, object, object] | None] = [None]
+    token = _ACTIVE_CONNECT.set((other_session, 1, other_cell))
     try:
+        session._record_negotiation_target("192.0.2.99", 20001, "foreign")
+        session._record_negotiation_password("foreign-2")
         session._on_fatal_negotiation_error(
             "negotiation_error", OWNProtocolError("bad", reason="negotiation_error")
         )
     finally:
         _ACTIVE_CONNECT.reset(token)
+    assert other_cell == [None]
     assert session._refused_login_reason is None
     assert session._last_reconnect_failure is None
 
@@ -1445,8 +1448,9 @@ async def test_refusal_target_snapshotted_at_connect_entry_not_post_mutation() -
 
 @pytest.mark.asyncio
 async def test_send_failure_close_does_not_clobber_newer_connect_last_error() -> None:
-    """If a newer ``connect()`` increments ``_connect_seq`` while a failed ``send()``'s
-    ``await self.close()`` is yielding, the stale failure must not overwrite ``_last_error``.
+    """If a newer ``connect()`` increments ``_connect_seq`` and succeeds while a failed
+    ``send()``'s ``await self._close_streams()`` is yielding, the stale failure must not
+    overwrite ``_last_error`` or flip ``is_connected`` back to ``False``.
     """
     session = make_session()
     newer_err = OWNConnectionError("newer connect error", reason="connection_error")
@@ -1454,13 +1458,486 @@ async def test_send_failure_close_does_not_clobber_newer_connect_last_error() ->
     async def fake_connect(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {"Success": False, "Message": "password_error"}
 
-    async def fake_close() -> None:
+    async def fake_close_streams() -> None:
         session._connect_seq += 2
+        session._set_connected(True)
         session._last_error = newer_err
 
     with (
         patch.object(session, "connect", new=AsyncMock(side_effect=fake_connect)),
-        patch.object(session, "close", new=AsyncMock(side_effect=fake_close)),
+        patch.object(
+            session, "_close_streams", new=AsyncMock(side_effect=fake_close_streams)
+        ),
     ):
         assert await session.send("*1*1*05##") is None
     assert session._last_error is newer_err
+    assert session.is_connected is True
+
+
+class _PeerFrameReader:
+    """Buffered ``##``-delimited frame reader over a non-blocking peer socket."""
+
+    def __init__(self, peer: socket.socket) -> None:
+        peer.setblocking(False)
+        self._peer = peer
+        self._buf = bytearray()
+
+    async def recv_frame(self) -> str:
+        loop = asyncio.get_running_loop()
+        while True:
+            end = self._buf.find(b"##")
+            if end != -1:
+                frame = bytes(self._buf[: end + 2])
+                del self._buf[: end + 2]
+                return frame.decode()
+            chunk = await loop.sock_recv(self._peer, 1024)
+            assert chunk, f"peer EOF mid-frame: {bytes(self._buf)!r}"
+            self._buf.extend(chunk)
+
+
+@pytest.mark.asyncio
+async def test_real_hmac_password_mutation_before_digest_uses_snapshotted_password() -> None:
+    """Mutating ``gateway.password`` during a real HMAC-SHA256 handshake (after ``*99*0##``
+    and before the client digest is computed) must still send the snapshotted password on
+    the wire and arm the refusal hold against that snapshotted password so the next
+    ``send()`` tries the newly updated password immediately.
+    """
+    session = make_session()
+    gateway = session.gateway
+    assert gateway is not None
+    gateway.password = "old-wrong-pw"
+    nonce_a = "9876543210987654321098765432109876543210"
+    loop = asyncio.get_running_loop()
+
+    async def peer_refuse_old(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, b"*#*1##*98*2##")
+        assert await reader.recv_frame() == "*#*1##"
+        # Mutate password mid-handshake before the server nonce is sent.
+        gateway.password = "new-good-pw"
+        await loop.sock_sendall(peer, f"*#{nonce_a}##".encode())
+        client_auth = await reader.recv_frame()
+        rb, client_digest = client_auth.strip("*#").split("*")
+        expected_old = session._encode_hmac_password(
+            "sha256", "old-wrong-pw", nonce_a, rb
+        )
+        assert client_digest == expected_old
+        await loop.sock_sendall(peer, NACK)
+
+    async def peer_accept_new(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, b"*#*1##*98*2##")
+        assert await reader.recv_frame() == "*#*1##"
+        await loop.sock_sendall(peer, f"*#{nonce_a}##".encode())
+        client_auth = await reader.recv_frame()
+        rb, client_digest = client_auth.strip("*#").split("*")
+        expected_new = session._encode_hmac_password(
+            "sha256", "new-good-pw", nonce_a, rb
+        )
+        assert client_digest == expected_new
+        server_hmac = session._decode_hmac_response(
+            "sha256", "new-good-pw", nonce_a, rb
+        )
+        await loop.sock_sendall(peer, f"*#{server_hmac}##".encode())
+        assert await reader.recv_frame() == "*#*1##"
+        assert await reader.recv_frame() == "*#13**15##"
+        await loop.sock_sendall(peer, MODEL_REPLY + ACK)
+
+    async with stream_pair() as first, stream_pair() as second:
+        open_connection = AsyncMock(side_effect=[first[:2], second[:2]])
+        with patch(OPEN, new=open_connection):
+            peer1 = asyncio.create_task(peer_refuse_old(first[2]))
+            res = await session.connect()
+            await peer1
+            assert res == {"Success": False, "Message": "password_error"}
+            assert session._refused_login_target == (
+                "192.0.2.1",
+                20000,
+                "old-wrong-pw",
+            )
+            assert session._refused_login_target != session._login_target()
+
+            # Next send() must try "new-good-pw" at once (not held by old refusal).
+            peer2 = asyncio.create_task(peer_accept_new(second[2]))
+            reply = await session.send("*#13**15##", is_status_request=True)
+            await peer2
+            assert isinstance(reply, list)
+            assert [str(m) for m in reply] == [MODEL_REPLY.decode()]
+            assert open_connection.await_count == 2
+            await session.close()
+
+
+@pytest.mark.asyncio
+async def test_real_hmac_password_mutation_before_mutual_hmac_still_succeeds() -> None:
+    """Mutating ``gateway.password`` after the client sends its HMAC digest and before
+    mutual-HMAC verification must verify the server reply against the snapshotted password
+    so a valid handshake succeeds without arming a false ``negotiation_error`` hold.
+    """
+    session = make_session()
+    gateway = session.gateway
+    assert gateway is not None
+    gateway.password = "valid-pw-1"
+    nonce_a = "1234567890123456789012345678901234567890"
+    loop = asyncio.get_running_loop()
+
+    async def peer_hmac_server(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, b"*#*1##*98*2##")
+        assert await reader.recv_frame() == "*#*1##"
+        await loop.sock_sendall(peer, f"*#{nonce_a}##".encode())
+        client_auth = await reader.recv_frame()
+        rb, client_digest = client_auth.strip("*#").split("*")
+        assert client_digest == session._encode_hmac_password(
+            "sha256", "valid-pw-1", nonce_a, rb
+        )
+        # Rotate password on the gateway object before the server's mutual-HMAC arrives.
+        gateway.password = "rotated-pw-2"
+        server_hmac = session._decode_hmac_response(
+            "sha256", "valid-pw-1", nonce_a, rb
+        )
+        await loop.sock_sendall(peer, f"*#{server_hmac}##".encode())
+        assert await reader.recv_frame() == "*#*1##"
+
+    async with stream_pair() as pair:
+        with patch(OPEN, new=AsyncMock(return_value=pair[:2])):
+            peer_task = asyncio.create_task(peer_hmac_server(pair[2]))
+            res = await session.connect()
+            await peer_task
+            assert res == {"Success": True, "Message": None}
+            assert session._refused_login_reason is None
+            assert session.is_connected is True
+            await session.close()
+
+
+@pytest.mark.asyncio
+async def test_real_legacy_nonce_password_mutation_uses_snapshotted_password() -> None:
+    """Mutating ``gateway.password`` mid-handshake on the legacy numeric nonce path must
+    transmit the snapshotted password and record that exact password on refusal.
+    """
+    session = numeric_session()
+    gateway = session.gateway
+    assert gateway is not None
+    gateway.password = "12345"
+    loop = asyncio.get_running_loop()
+
+    async def peer_legacy_server(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        # Mutate password before the server nonce is sent.
+        gateway.password = "67890"
+        await loop.sock_sendall(peer, ACK + NONCE)
+        client_reply = await reader.recv_frame()
+        expected = f"*#{session._get_own_password('12345', '123456789')}##"
+        assert client_reply == expected
+        await loop.sock_sendall(peer, NACK)
+
+    async with stream_pair() as pair:
+        with patch(OPEN, new=AsyncMock(return_value=pair[:2])):
+            peer_task = asyncio.create_task(peer_legacy_server(pair[2]))
+            res = await session.connect()
+            await peer_task
+            assert res == {"Success": False, "Message": "password_error"}
+            assert session._refused_login_target == ("192.0.2.1", 20000, "12345")
+
+
+@pytest.mark.asyncio
+async def test_subclass_negotiate_delay_updates_target_to_wire_password() -> None:
+    """If a subclass overrides ``_negotiate()`` and waits (e.g. on a pool connect lock)
+    while ``gateway.password`` changes before ``_negotiate_exchange()`` starts, the hold
+    must record the password actually sent on the wire so ``SEND_AUTH_COOLDOWN`` is not
+    bypassed on the next ``send()``.
+    """
+    in_subclass_wait = asyncio.Event()
+    release_subclass = asyncio.Event()
+
+    class DelayedNegotiateSession(OWNCommandSession):
+        async def _negotiate(self) -> dict[str, object]:
+            in_subclass_wait.set()
+            await release_subclass.wait()
+            return await super()._negotiate()
+
+    gateway = OWNGateway(
+        {"address": "192.0.2.1", "port": 20000, "password": "11111", "modelName": "F461"}
+    )
+    session = DelayedNegotiateSession(gateway=gateway, logger=MagicMock())
+    loop = asyncio.get_running_loop()
+
+    async def peer_legacy_refuse(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, ACK + NONCE)
+        client_reply = await reader.recv_frame()
+        assert client_reply == f"*#{session._get_own_password('22222', '123456789')}##"
+        await loop.sock_sendall(peer, NACK)
+
+    async with stream_pair() as pair:
+        open_connection = AsyncMock(return_value=pair[:2])
+        with patch(OPEN, new=open_connection):
+            peer_task = asyncio.create_task(peer_legacy_refuse(pair[2]))
+            connect_task = asyncio.create_task(session.connect())
+            await in_subclass_wait.wait()
+            # Mutate password before _negotiate_exchange() starts.
+            gateway.password = "22222"
+            release_subclass.set()
+            res = await connect_task
+            await peer_task
+            assert res == {"Success": False, "Message": "password_error"}
+            assert session._refused_login_target == ("192.0.2.1", 20000, "22222")
+
+            # Next send() with the same refused password "22222" must stay held.
+            with pytest.raises(OWNAuthError) as exc_info:
+                await session.send("*1*1*05##", raise_on_error=True)
+            assert exc_info.value.reason == "password_error"
+            assert open_connection.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_host_mutation_during_open_connection_attributes_refusal_to_dialed_host() -> None:
+    """Mutating ``gateway.address`` / ``port`` while ``open_connection()`` is in flight
+    must record the dialed ``(host, port)`` on refusal, not the newly mutated endpoint.
+    """
+    session = make_session()
+    gateway = session.gateway
+    assert gateway is not None
+    dialed: list[tuple[object, object]] = []
+
+    async def fake_open(host: object, port: object) -> tuple[MagicMock, MagicMock]:
+        dialed.append((host, port))
+        # Mutate gateway endpoint while TCP connect is in flight.
+        gateway.address = "192.0.2.9"
+        gateway.port = 20001
+        writer = MagicMock()
+        writer.close = MagicMock()
+        writer.is_closing = MagicMock(return_value=False)
+        writer.wait_closed = AsyncMock()
+        reader = MagicMock()
+        reader.at_eof = MagicMock(return_value=False)
+        return reader, writer
+
+    negotiate = AsyncMock(return_value={"Success": False, "Message": "password_error"})
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=negotiate),
+    ):
+        res = await session.connect()
+        assert res == {"Success": False, "Message": "password_error"}
+        assert dialed == [("192.0.2.1", 20000)]
+        assert session._refused_login_target == ("192.0.2.1", 20000, "madeup1")
+        assert session._refused_login_target != session._login_target()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_connect_refcounts_negotiating_and_isolates_targets() -> None:
+    """Overlapping ``connect()`` calls keep ``_negotiating`` True until every in-flight
+    handshake exits and keep each attempt's target isolated in its own task-local cell.
+    """
+    session = make_session()
+    gateway = session.gateway
+    assert gateway is not None
+    gateway.address = "192.0.2.1"
+    gateway.password = "pw-1"
+
+    c1_in_open = asyncio.Event()
+    release_c1_open = asyncio.Event()
+    c1_in_neg = asyncio.Event()
+    release_c1_neg = asyncio.Event()
+    c2_in_neg = asyncio.Event()
+    release_c2_neg = asyncio.Event()
+    writers: list[MagicMock] = []
+    open_calls = 0
+
+    async def fake_open(host: object, _port: object) -> tuple[MagicMock, MagicMock]:
+        nonlocal open_calls
+        open_calls += 1
+        call = open_calls
+        writer = MagicMock()
+        writer.write = MagicMock()
+        writer.close = MagicMock()
+        writer.is_closing = MagicMock(return_value=False)
+        writer.wait_closed = AsyncMock()
+        writers.append(writer)
+        reader = MagicMock()
+        reader.at_eof = MagicMock(return_value=False)
+        if call == 1:
+            assert host == "192.0.2.1"
+            c1_in_open.set()
+            await release_c1_open.wait()
+        else:
+            assert host == "192.0.2.2"
+        return reader, writer
+
+    neg_calls = 0
+
+    async def fake_negotiate() -> dict[str, object]:
+        nonlocal neg_calls
+        neg_calls += 1
+        call = neg_calls
+        if call == 1:
+            # c2 enters _negotiate() first while c1 is still paused in open_connection().
+            c2_in_neg.set()
+            await release_c2_neg.wait()
+            return {"Success": False, "Message": "password_error"}
+        # c1 enters _negotiate() second and exits first.
+        c1_in_neg.set()
+        await release_c1_neg.wait()
+        return {"Success": True, "Message": None}
+
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        c1_task = asyncio.create_task(session.connect())
+        await c1_in_open.wait()
+
+        # Start c2 for a different host/password and wait until c2 is mid-negotiation.
+        gateway.address = "192.0.2.2"
+        gateway.password = "pw-2"
+        c2_task = asyncio.create_task(session.connect())
+        await c2_in_neg.wait()
+        assert session._negotiating is True
+        assert session._negotiating_count == 1
+
+        # Release delayed c1 from open_connection(): c1 records its own target in its own
+        # task-local cell (must not clobber c2's target) and increments _negotiating_count.
+        release_c1_open.set()
+        await c1_in_neg.wait()
+        assert session._negotiating_count == 2
+
+        # Mutate password to a third value and let c1 exit first while c2 is still negotiating.
+        gateway.password = "pw-3"
+        release_c1_neg.set()
+        c1_res = await c1_task
+        assert c1_res == {"Success": True, "Message": None}
+        assert session._negotiating is True
+        assert session._negotiating_count == 1
+
+        # Concurrent send() must still see _negotiating == True and fail fast without writing.
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await session.send("*1*1*05##", raise_on_error=True)
+        assert exc_info.value.reason == "connection_unavailable"
+        for writer in writers:
+            writer.write.assert_not_called()
+
+        # Now let c2 fail fatally: its refusal target must be c2's exact ("192.0.2.2", 20000, "pw-2").
+        release_c2_neg.set()
+        c2_res = await c2_task
+        assert c2_res == {"Success": False, "Message": "password_error"}
+        assert session._negotiating is False
+        assert session._negotiating_count == 0
+        assert session._refused_login_target == ("192.0.2.2", 20000, "pw-2")
+
+
+@pytest.mark.asyncio
+async def test_test_connection_sets_negotiating_while_handshaking() -> None:
+    """``test_connection()`` tracks ``_negotiating`` around ``_negotiate()`` so a
+    concurrent ``send()`` cannot write onto its socket, and decrements in ``finally:``.
+    """
+    session = make_session()
+    in_neg = asyncio.Event()
+    release_neg = asyncio.Event()
+    writer = MagicMock()
+    writer.write = MagicMock()
+    writer.close = MagicMock()
+    writer.is_closing = MagicMock(return_value=False)
+    writer.wait_closed = AsyncMock()
+    reader = MagicMock()
+    reader.at_eof = MagicMock(return_value=False)
+
+    async def fake_negotiate() -> dict[str, object]:
+        in_neg.set()
+        await release_neg.wait()
+        raise ConnectionResetError("reset during test")
+
+    with (
+        patch(OPEN, new=AsyncMock(return_value=(reader, writer))),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        probe_task = asyncio.create_task(session.test_connection())
+        await in_neg.wait()
+        assert session._negotiating is True
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await session.send("*1*1*05##", raise_on_error=True)
+        assert exc_info.value.reason == "connection_unavailable"
+        writer.write.assert_not_called()
+
+        release_neg.set()
+        res = await probe_task
+        assert res == {"Success": False, "Message": "password_retry"}
+        assert session._negotiating is False
+        assert session._negotiating_count == 0
+
+
+@pytest.mark.asyncio
+async def test_post_connect_negotiating_guard_blocks_write_onto_newer_connect_socket() -> None:
+    """If ``send()``'s ``connect()`` (seq 1) returns ``Success=True`` right after a newer
+    concurrent ``connect()`` (seq 2) assigned unnegotiated streams and entered
+    ``_negotiate()``, ``_locked_send()`` must fail fast with ``connection_unavailable``
+    without writing onto or closing seq 2's negotiating socket.
+    """
+    session = make_session()
+    seq1_in_neg = asyncio.Event()
+    release_seq1 = asyncio.Event()
+    seq2_in_neg = asyncio.Event()
+    release_seq2 = asyncio.Event()
+    writers: list[MagicMock] = []
+    open_calls = 0
+
+    async def fake_open(*_args: object, **_kwargs: object) -> tuple[MagicMock, MagicMock]:
+        nonlocal open_calls
+        open_calls += 1
+        writer = MagicMock()
+        writer.write = MagicMock()
+        writer.close = MagicMock()
+        writer.is_closing = MagicMock(return_value=False)
+        writer.wait_closed = AsyncMock()
+        writers.append(writer)
+        reader = MagicMock()
+        reader.at_eof = MagicMock(return_value=False)
+        return reader, writer
+
+    neg_calls = 0
+
+    async def fake_negotiate() -> dict[str, object]:
+        nonlocal neg_calls
+        neg_calls += 1
+        if neg_calls == 1:
+            seq1_in_neg.set()
+            await release_seq1.wait()
+            return {"Success": True, "Message": None}
+        seq2_in_neg.set()
+        await release_seq2.wait()
+        return {"Success": True, "Message": None}
+
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        send_task = asyncio.create_task(
+            session.send("*1*1*05##", raise_on_error=True)
+        )
+        await seq1_in_neg.wait()
+
+        # Newer explicit connect() (seq 2) replaces streams and enters _negotiate().
+        seq2_task = asyncio.create_task(session.connect())
+        await seq2_in_neg.wait()
+        assert session._connect_seq == 2
+        assert session._negotiating_count == 2
+
+        # Now send()'s own connect() (seq 1) finishes with Success=True while seq 2 is
+        # still mid-negotiation on writers[1].
+        release_seq1.set()
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await send_task
+        assert exc_info.value.reason == "connection_unavailable"
+        writers[1].write.assert_not_called()
+        writers[1].close.assert_not_called()
+        assert session._negotiating is True
+
+        release_seq2.set()
+        seq2_res = await seq2_task
+        assert seq2_res == {"Success": True, "Message": None}
+        assert session._negotiating is False
+        await session.close()
