@@ -326,6 +326,10 @@ class F453AVProfile(GatewayProfile):
       WHO 22 requests with ``out``) in ``sound-ts08.tsv`` and ``sound-who22.tsv``.
     - Authentication: ``openserver`` uses legacy OPEN password authentication
       (no HMAC), matching the TiF453AV user guide (p. 18, default 12345).
+    - WHO 4 (Thermoregulation): Gen B ``bt_termo`` drops plain ``*#4*Z*20##``
+      and ``*#4*Z*60##``; general ``*#4*0##`` emits point-to-point SCS queries
+      to non-existent zone 0 (``QUIRK-15``) and stalls with 0 replies on
+      physical plants, so ``supports_general_heating_status`` is ``False``.
     - WHO 7: Legrand's WHO 7 specification names the F453AV as its device
       (p. 1, https://developer.legrand.com/uploads/2019/12/WHO_7.pdf). OWNd does
       not model WHO 7, so it is not listed in ``supported_who``.
@@ -832,6 +836,8 @@ class Bticino3488Profile(GatewayProfile):
             auth_measured=True,
             audio_measured=False,
             supports_audio=True,
+            supports_native_transitions=True,
+            supports_extended_frames=True,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=True,

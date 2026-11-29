@@ -379,6 +379,8 @@ def test_p1_10_bticino_3488_profile(name: str) -> None:
     assert profile.auth_measured is True
     assert profile.audio_measured is False
     assert profile.supports_audio is True
+    assert profile.supports_native_transitions is True
+    assert profile.supports_extended_frames is True
     assert profile.supports_general_heating_status is False
     assert profile.supports_heating_zone_status is True
     assert profile.supports_heating_actuator_status is True

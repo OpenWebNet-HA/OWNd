@@ -75,7 +75,7 @@ def destructive_frame_reason(frame: str) -> str | None:
     the session), so the paths cannot drift: the WHO 4 dimension 22 crash
     forms, the WHO 18 dimension 52 crash forms, the bare WHO 22 power frame,
     and the ``bt_termo`` WHO 4 crash vectors (bare ``#`` WHERE, oversized
-    WHERE / dimension-write first value, and missing required arguments on
+    WHO / WHERE / dimension-write first value, and missing required arguments on
     ``#14`` / ``#7`` writes).
     """
     if is_who4_dimension_22_crash_form(frame):
