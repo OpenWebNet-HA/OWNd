@@ -1941,3 +1941,195 @@ async def test_post_connect_negotiating_guard_blocks_write_onto_newer_connect_so
         assert seq2_res == {"Success": True, "Message": None}
         assert session._negotiating is False
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_send_cancelled_mid_real_hmac_negotiation_closes_unnegotiated_socket() -> None:
+    """Cancelling ``send()`` while its internal ``connect()`` is mid-HMAC-handshake must
+    close and clear the unnegotiated socket so the next ``send()`` opens a fresh
+    authenticated session instead of writing onto the half-open socket or reading the
+    buffered ``*#*1##`` challenge preamble as a false command ACK.
+    """
+    session = make_session()
+    gateway = session.gateway
+    assert gateway is not None
+    gateway.password = "valid-hmac-pw"
+    nonce_a = "2468013579246801357924680135792468013579"
+    loop = asyncio.get_running_loop()
+    challenge_queued = asyncio.Event()
+
+    async def peer_aborted_handshake(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, b"*#*1##*98*2##")
+        challenge_queued.set()
+        # Session must close this unnegotiated socket without sending any command bytes.
+        leftover = await loop.sock_recv(peer, 1024)
+        assert leftover in (b"", b"*#*1##")
+
+    async def peer_fresh_session(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*0##"
+        await loop.sock_sendall(peer, b"*#*1##*98*2##")
+        assert await reader.recv_frame() == "*#*1##"
+        await loop.sock_sendall(peer, f"*#{nonce_a}##".encode())
+        client_auth = await reader.recv_frame()
+        rb, client_digest = client_auth.strip("*#").split("*")
+        assert client_digest == session._encode_hmac_password(
+            "sha256", "valid-hmac-pw", nonce_a, rb
+        )
+        server_hmac = session._decode_hmac_response(
+            "sha256", "valid-hmac-pw", nonce_a, rb
+        )
+        await loop.sock_sendall(peer, f"*#{server_hmac}##".encode())
+        assert await reader.recv_frame() == "*#*1##"
+        assert await reader.recv_frame() == "*#13**15##"
+        await loop.sock_sendall(peer, MODEL_REPLY + ACK)
+
+    # Pause _read_frame on the second signaling read so *#*1##*98*2## sits buffered
+    # when cancellation strikes.
+    orig_read_frame = session._read_frame
+    read_calls = 0
+    paused_in_negotiate = asyncio.Event()
+
+    async def controlled_read_frame(timeout: float | None = None) -> str:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            await challenge_queued.wait()
+            paused_in_negotiate.set()
+            await asyncio.Event().wait()
+        return await orig_read_frame(timeout)
+
+    async with stream_pair() as first, stream_pair() as second:
+        open_connection = AsyncMock(side_effect=[first[:2], second[:2]])
+        with patch(OPEN, new=open_connection):
+            peer1 = asyncio.create_task(peer_aborted_handshake(first[2]))
+            with patch.object(session, "_read_frame", side_effect=controlled_read_frame):
+                send_task = asyncio.create_task(
+                    session.send("*#13**15##", is_status_request=True)
+                )
+                await paused_in_negotiate.wait()
+                assert session.is_open is True
+                assert session._negotiating is True
+
+                send_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await send_task
+
+            await peer1
+            assert session.is_open is False
+            assert session._negotiating is False
+            assert session._negotiating_count == 0
+
+            # Subsequent send() must reconnect cleanly and authenticate on second socket.
+            peer2 = asyncio.create_task(peer_fresh_session(second[2]))
+            reply = await session.send("*#13**15##", is_status_request=True)
+            await peer2
+            assert isinstance(reply, list)
+            assert [str(m) for m in reply] == [MODEL_REPLY.decode()]
+            assert open_connection.await_count == 2
+            await session.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_non_oserror_exception_in_negotiate_cleans_up_streams() -> None:
+    """A non-``OSError`` exception raised by a subclass ``_negotiate()`` override (such as
+    a pool shutdown abort) must close and clear the unnegotiated streams before propagating.
+    """
+
+    class _PoolAbortedError(Exception):
+        """Sentinel non-OSError subclass abort."""
+
+    session = make_session()
+    writer = MagicMock()
+    writer.close = MagicMock()
+    writer.is_closing = MagicMock(return_value=False)
+    writer.wait_closed = AsyncMock()
+    reader = MagicMock()
+    reader.at_eof = MagicMock(return_value=False)
+
+    with (
+        patch(OPEN, new=AsyncMock(return_value=(reader, writer))),
+        patch.object(
+            session, "_negotiate", new=AsyncMock(side_effect=_PoolAbortedError("stopped"))
+        ),
+    ):
+        with pytest.raises(_PoolAbortedError):
+            await session.connect()
+
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
+    assert session.is_open is False
+    assert session._negotiating is False
+    assert session._negotiating_count == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_older_connect_closes_own_writer_without_clobbering_newer_connect() -> None:
+    """When overlapping ``connect()`` calls are in ``_negotiate()`` and the older call is
+    cancelled after the newer call already replaced ``_stream_writer``, the older call
+    closes only its own writer and leaves the newer call's streams and negotiation intact.
+    """
+    session = make_session()
+    c1_in_neg = asyncio.Event()
+    c2_in_neg = asyncio.Event()
+    release_c2 = asyncio.Event()
+    writers: list[MagicMock] = []
+    readers: list[MagicMock] = []
+
+    async def fake_open(*_args: object, **_kwargs: object) -> tuple[MagicMock, MagicMock]:
+        writer = MagicMock()
+        writer.write = MagicMock()
+        writer.close = MagicMock()
+        writer.is_closing = MagicMock(return_value=False)
+        writer.wait_closed = AsyncMock()
+        writers.append(writer)
+        reader = MagicMock()
+        reader.at_eof = MagicMock(return_value=False)
+        readers.append(reader)
+        return reader, writer
+
+    neg_calls = 0
+
+    async def fake_negotiate() -> dict[str, object]:
+        nonlocal neg_calls
+        neg_calls += 1
+        if neg_calls == 1:
+            c1_in_neg.set()
+            await asyncio.Event().wait()
+        c2_in_neg.set()
+        await release_c2.wait()
+        return {"Success": True, "Message": None}
+
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        c1_task = asyncio.create_task(session.connect())
+        await c1_in_neg.wait()
+
+        c2_task = asyncio.create_task(session.connect())
+        await c2_in_neg.wait()
+        assert session._stream_writer is writers[1]
+        assert session._negotiating_count == 2
+
+        c1_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await c1_task
+
+        writers[0].close.assert_called_once()
+        writers[0].wait_closed.assert_awaited_once()
+        writers[1].close.assert_not_called()
+        assert session._stream_reader is readers[1]
+        assert session._stream_writer is writers[1]
+        assert session._negotiating is True
+        assert session._negotiating_count == 1
+
+        release_c2.set()
+        res = await c2_task
+        assert res == {"Success": True, "Message": None}
+        assert session.is_open is True
+        assert session.is_connected is True
+        assert session._negotiating is False
+        await session.close()

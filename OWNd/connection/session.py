@@ -495,13 +495,12 @@ class OWNSession:
             try:
                 host, port = self._gateway.address, self._gateway.port
                 # Bound the connect: open_connection has no timeout of its own.
-                (
-                    self._stream_reader,
-                    self._stream_writer,
-                ) = await asyncio.wait_for(
+                reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(host, port),
                     timeout=CONNECT_TIMEOUT,
                 )
+                self._stream_reader = reader
+                self._stream_writer = writer
                 self._apply_tcp_keepalive()
                 self._record_negotiation_target(
                     host, port, self._gateway.password
@@ -512,6 +511,18 @@ class OWNSession:
                 )
                 try:
                     result = await self._negotiate()
+                except BaseException:
+                    # Release this attempt's unnegotiated socket on any
+                    # exception (including CancelledError or a subclass abort
+                    # that bypasses the retry handlers below) without
+                    # disturbing a newer overlapping connect()'s streams.
+                    if self._stream_writer is writer:
+                        self._stream_reader = None
+                        self._stream_writer = None
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+                    raise
                 finally:
                     self._negotiating_count -= 1
                     self._negotiation_close_is_routine = False
