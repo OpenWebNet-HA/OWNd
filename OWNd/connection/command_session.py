@@ -163,6 +163,7 @@ class OWNCommandSession(OWNSession):
     ) -> dict[str, Any] | None:
         self._connect_seq += 1
         seq = self._connect_seq
+        self._negotiation_target = None
         if (
             self._refused_login_reason is not None
             and self._refused_login_target != self._login_target()
@@ -224,14 +225,19 @@ class OWNCommandSession(OWNSession):
     def _hold_refused_login(self, reason: object, seq: int) -> None:
         """Start the SEND_AUTH_COOLDOWN hold when ``reason`` is a login refused for good, once, and only for the latest ``connect()`` (``seq``).
 
-        The hold records the address, port and password the gateway object holds when the refusal becomes known.
+        The hold records the address, port and password snapshotted at ``_negotiate()`` entry
+        (falling back to ``_login_target()`` when negotiation did not start).
         """
         if seq != self._connect_seq or self._refused_login_seq == seq:
             return
         if isinstance(reason, str) and reason in _FATAL_NEGOTIATION_ERRORS:
             self._last_reconnect_failure = time.monotonic()
             self._refused_login_reason = reason
-            self._refused_login_target = self._login_target()
+            self._refused_login_target = (
+                self._negotiation_target
+                if self._negotiation_target is not None
+                else self._login_target()
+            )
             self._refused_login_seq = seq
 
     @classmethod
@@ -552,7 +558,7 @@ class OWNCommandSession(OWNSession):
             # socket and reopening below is not a replay. The same holds when
             # the gateway sent something before closing (an F461 2.0.11 sends
             # ``*#*0##`` 1 ms before its FIN).
-            if self._peer_closed():
+            if not self._negotiating and self._peer_closed():
                 self._logger.debug(
                     "%s Command session was closed by the gateway while idle; "
                     "reopening it before `%s`.",
@@ -561,7 +567,11 @@ class OWNCommandSession(OWNSession):
                 )
                 await self._close_streams()
 
-            if self._stream_reader is None or self._stream_writer is None:
+            if (
+                self._stream_reader is None
+                or self._stream_writer is None
+                or self._negotiating
+            ):
                 now = time.monotonic()
                 refused_reason = self._refused_login_reason
                 if (
@@ -598,7 +608,7 @@ class OWNCommandSession(OWNSession):
                     # then fails without a login (gateway unreachable) would
                     # restart the 60 s under the old reason.
                     self._clear_refused_login()
-                if (
+                if self._negotiating or (
                     self._last_reconnect_failure is not None
                     and (now - self._last_reconnect_failure)
                     < SEND_RECONNECT_COOLDOWN
@@ -642,7 +652,8 @@ class OWNCommandSession(OWNSession):
                     if self._connect_seq <= seq_before + 1:
                         self._last_reconnect_failure = time.monotonic()
                         await self.close()
-                        self._last_error = err
+                        if self._connect_seq <= seq_before + 1:
+                            self._last_error = err
                     self._logger.warning(
                         "%s Command session unavailable; message `%s` not sent.",
                         self._log_id,

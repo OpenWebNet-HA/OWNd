@@ -847,56 +847,73 @@ async def test_test_connection_negotiation_error_does_not_arm_hold() -> None:
 
 @pytest.mark.asyncio
 async def test_same_target_explicit_connect_keeps_refusal_hold_while_in_flight() -> None:
-    """An explicit ``connect()`` for the same refused target keeps the hold active while
-    it is opening the TCP connection, so concurrent ``send()`` calls do not open extra
-    connections, and lifts the hold once negotiation succeeds.
-
-    The ``connect()`` is held inside ``open_connection`` before the streams are assigned;
-    once streams are assigned, ``connect()`` negotiates with them and that window is not
-    covered here.
+    """An explicit ``connect()`` for the same refused target keeps the hold active both
+    while opening TCP and while awaiting ``_negotiate()``, so concurrent ``send()`` calls
+    neither open extra connections nor write onto the negotiating socket, and lifts the
+    hold once negotiation succeeds.
     """
     session = make_session()
-    in_flight = asyncio.Event()
-    release_connect = asyncio.Event()
+    in_open = asyncio.Event()
+    release_open = asyncio.Event()
+    in_negotiate = asyncio.Event()
+    release_negotiate = asyncio.Event()
     open_calls = 0
+    writers: list[MagicMock] = []
 
     async def fake_open(*_args: object, **_kwargs: object) -> tuple[MagicMock, MagicMock]:
         nonlocal open_calls
         open_calls += 1
         writer = MagicMock()
+        writer.write = MagicMock()
         writer.close = MagicMock()
         writer.is_closing = MagicMock(return_value=False)
         writer.wait_closed = AsyncMock()
+        writers.append(writer)
         reader = MagicMock()
         reader.at_eof = MagicMock(return_value=False)
         if open_calls == 2:
-            in_flight.set()
-            await release_connect.wait()
+            in_open.set()
+            await release_open.wait()
         return reader, writer
 
-    negotiate_results = [
-        {"Success": False, "Message": "password_error"},
-        {"Success": True, "Message": "ok"},
-    ]
+    negotiate_calls = 0
+
+    async def fake_negotiate() -> dict[str, object]:
+        nonlocal negotiate_calls
+        negotiate_calls += 1
+        if negotiate_calls == 1:
+            return {"Success": False, "Message": "password_error"}
+        in_negotiate.set()
+        await release_negotiate.wait()
+        return {"Success": True, "Message": "ok"}
 
     with (
         patch(OPEN, new=AsyncMock(side_effect=fake_open)),
-        patch.object(session, "_negotiate", new=AsyncMock(side_effect=negotiate_results)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
     ):
         first = await session.connect()
         assert first is not None and first["Message"] == "password_error"
         assert open_calls == 1
 
-        # Same-target explicit connect starts; while in-flight, concurrent send() stays held.
+        # Same-target explicit connect starts; while in open_connection(), send() stays held.
         retry_task = asyncio.create_task(session.connect())
-        await in_flight.wait()
+        await in_open.wait()
         with pytest.raises(OWNAuthError) as exc_info:
             await session.send("*1*1*05##", raise_on_error=True)
         assert exc_info.value.reason == "password_error"
         assert open_calls == 2
 
+        # Once streams are assigned and _negotiate() is running, send() still stays held
+        # and does not write onto the negotiating socket.
+        release_open.set()
+        await in_negotiate.wait()
+        with pytest.raises(OWNAuthError) as exc_info2:
+            await session.send("*1*1*05##", raise_on_error=True)
+        assert exc_info2.value.reason == "password_error"
+        writers[-1].write.assert_not_called()
+
         # Once explicit connect succeeds, hold is cleared.
-        release_connect.set()
+        release_negotiate.set()
         second = await retry_task
         assert second is not None and second["Success"] is True
         assert session._refused_login_reason is None
@@ -1340,3 +1357,110 @@ async def test_send_stale_reconnect_success_does_not_clear_newer_hold_timestamp(
     assert session._last_reconnect_failure == hold_ts
     assert session._refused_login_reason == "password_error"
     await session.close()
+
+
+@pytest.mark.asyncio
+async def test_send_during_non_held_negotiation_fails_fast_without_touching_socket() -> None:
+    """When an explicit ``connect()`` is awaiting ``_negotiate()`` with no refusal hold,
+    a concurrent ``send()`` must not write onto the negotiating socket or open a second one.
+    """
+    session = make_session()
+    in_negotiate = asyncio.Event()
+    release_negotiate = asyncio.Event()
+    open_calls = 0
+    writer = MagicMock()
+    writer.write = MagicMock()
+    writer.close = MagicMock()
+    writer.is_closing = MagicMock(return_value=False)
+    writer.wait_closed = AsyncMock()
+    reader = MagicMock()
+    reader.at_eof = MagicMock(return_value=False)
+
+    async def fake_open(*_args: object, **_kwargs: object) -> tuple[MagicMock, MagicMock]:
+        nonlocal open_calls
+        open_calls += 1
+        return reader, writer
+
+    async def fake_negotiate() -> dict[str, object]:
+        in_negotiate.set()
+        await release_negotiate.wait()
+        return {"Success": True, "Message": None}
+
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        connect_task = asyncio.create_task(session.connect())
+        await in_negotiate.wait()
+        assert await session.send("*1*1*05##") is None
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await session.send("*1*1*05##", raise_on_error=True)
+        assert exc_info.value.reason == "connection_unavailable"
+        writer.write.assert_not_called()
+        assert open_calls == 1
+        release_negotiate.set()
+        res = await connect_task
+        assert res is not None and res["Success"] is True
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_refusal_target_snapshotted_at_connect_entry_not_post_mutation() -> None:
+    """Changing ``gateway.password`` while an old-password handshake is in flight must arm
+    the refusal hold against the old password, not the newly updated password.
+    """
+    session = make_session()
+    in_negotiate = asyncio.Event()
+    release_negotiate = asyncio.Event()
+
+    async def fake_open(*_args: object, **_kwargs: object) -> tuple[MagicMock, MagicMock]:
+        writer = MagicMock()
+        writer.close = MagicMock()
+        writer.is_closing = MagicMock(return_value=False)
+        writer.wait_closed = AsyncMock()
+        reader = MagicMock()
+        reader.at_eof = MagicMock(return_value=False)
+        return reader, writer
+
+    async def fake_negotiate() -> dict[str, object]:
+        in_negotiate.set()
+        await release_negotiate.wait()
+        return {"Success": False, "Message": "password_error"}
+
+    with (
+        patch(OPEN, new=AsyncMock(side_effect=fake_open)),
+        patch.object(session, "_negotiate", new=AsyncMock(side_effect=fake_negotiate)),
+    ):
+        old_target = session._login_target()
+        connect_task = asyncio.create_task(session.connect())
+        await in_negotiate.wait()
+        assert session._gateway is not None
+        session._gateway.password = "new-good-password"
+        release_negotiate.set()
+        res = await connect_task
+        assert res is not None and res["Message"] == "password_error"
+        assert session._refused_login_target == old_target
+        assert session._refused_login_target != session._login_target()
+
+
+@pytest.mark.asyncio
+async def test_send_failure_close_does_not_clobber_newer_connect_last_error() -> None:
+    """If a newer ``connect()`` increments ``_connect_seq`` while a failed ``send()``'s
+    ``await self.close()`` is yielding, the stale failure must not overwrite ``_last_error``.
+    """
+    session = make_session()
+    newer_err = OWNConnectionError("newer connect error", reason="connection_error")
+
+    async def fake_connect(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"Success": False, "Message": "password_error"}
+
+    async def fake_close() -> None:
+        session._connect_seq += 2
+        session._last_error = newer_err
+
+    with (
+        patch.object(session, "connect", new=AsyncMock(side_effect=fake_connect)),
+        patch.object(session, "close", new=AsyncMock(side_effect=fake_close)),
+    ):
+        assert await session.send("*1*1*05##") is None
+    assert session._last_error is newer_err

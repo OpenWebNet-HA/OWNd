@@ -164,6 +164,9 @@ class OWNSession:
         # True while connect() negotiates an attempt that a retry follows and
         # that is the first of its loop: see _negotiate_exchange().
         self._negotiation_close_is_routine = False
+        # True while connect() has assigned streams and is awaiting _negotiate().
+        self._negotiating = False
+        self._negotiation_target: tuple[object, object, object] | None = None
         self._connected = False
         # Enable OS-level TCP keepalive on the socket (event session only).
         self._tcp_keepalive = False
@@ -481,12 +484,19 @@ class OWNSession:
                     timeout=CONNECT_TIMEOUT,
                 )
                 self._apply_tcp_keepalive()
+                self._negotiating = True
+                self._negotiation_target = (
+                    (self._gateway.address, self._gateway.port, self._gateway.password)
+                    if self._gateway is not None
+                    else None
+                )
                 self._negotiation_close_is_routine = (
                     retry_count == 0 and max_attempts > 1
                 )
                 try:
                     result = await self._negotiate()
                 finally:
+                    self._negotiating = False
                     self._negotiation_close_is_routine = False
                 if result.get("Success"):
                     self._last_error = None
