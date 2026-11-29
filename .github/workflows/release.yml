@@ -3,6 +3,10 @@ name: Release
 on:
   release:
     types: [published]
+  # Dispatch directly from the target v* tag ref (Actions UI "Use workflow from:
+  # Tag vX.Y.Z" or `gh workflow run release.yml --ref vX.Y.Z`) so `github.ref`
+  # satisfies the `pypi` environment's `v*` tag-only deployment policy without
+  # any `github.ref` / input-tag divergence.
   workflow_dispatch:
 
 permissions:
@@ -13,19 +17,37 @@ jobs:
     name: Validate and test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.ref }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]" packaging ruff mypy
+      - name: Verify release tag and master ancestry
+        env:
+          TARGET_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v[0-9]* || "$GITHUB_REF" != "refs/tags/${TARGET_TAG}" ]]; then
+            echo "::error::Release workflow must run from a 'refs/tags/v*' tag ref (got GITHUB_REF='$GITHUB_REF', TARGET_TAG='$TARGET_TAG'). Dispatch with '--ref vX.Y.Z' or 'Use workflow from: Tag vX.Y.Z'."
+            exit 1
+          fi
+          git fetch --no-tags https://github.com/OpenWebNet-HA/OWNd.git +refs/heads/master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/master; then
+            echo "::error::Release commit $(git rev-parse HEAD) is not an ancestor of origin/master (unaudited branch commits cannot be released)."
+            exit 1
+          fi
+          python -c 'import os, sys, OWNd; from packaging.version import Version; tag = os.environ["TARGET_TAG"].removeprefix("v"); sys.exit(0 if Version(tag) == Version(OWNd.__version__) else f"Tag {tag!r} != OWNd.__version__ {OWNd.__version__!r}")'
       - name: Lint and type check
         run: |
-          ruff check OWNd tests setup.py
-          mypy OWNd
+          ruff check OWNd tests setup.py scripts tools
+          mypy OWNd tests/typing
+          python scripts/verify_library_standards.py
       - name: Run tests
         run: python -m pytest -q
 
@@ -40,22 +62,41 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      # No pip cache: this job publishes to PyPI, and a cache writable from PRs
+      # must never feed distribution build steps.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.ref }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
       - name: Install packaging tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build twine check-wheel-contents
+          python -m pip install build twine check-wheel-contents packaging
+      - name: Verify release tag and master ancestry before PyPI publish
+        env:
+          TARGET_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v[0-9]* || "$GITHUB_REF" != "refs/tags/${TARGET_TAG}" ]]; then
+            echo "::error::Refusing PyPI publish: workflow must run from a 'refs/tags/v*' tag ref (got GITHUB_REF='$GITHUB_REF', TARGET_TAG='$TARGET_TAG')."
+            exit 1
+          fi
+          git fetch --no-tags https://github.com/OpenWebNet-HA/OWNd.git +refs/heads/master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/master; then
+            echo "::error::Refusing PyPI publish: commit $(git rev-parse HEAD) is not on origin/master."
+            exit 1
+          fi
+          python -c 'import os, re, sys, pathlib; from packaging.version import Version; tag = os.environ["TARGET_TAG"].removeprefix("v"); m = re.search(r"^__version__\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]", pathlib.Path("OWNd/__init__.py").read_text(encoding="utf-8"), re.M); ver = m.group(1) if m else ""; sys.exit(0 if ver and Version(tag) == Version(ver) else f"Tag {tag!r} != OWNd/__init__.py version {ver!r}")'
       - name: Build distributions
         run: python -m build --outdir dist
       - name: Validate distributions
         run: |
-          python -m twine check dist/*
+          python -m twine check --strict dist/*
           check-wheel-contents dist/*.whl
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/

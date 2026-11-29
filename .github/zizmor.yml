@@ -1,0 +1,6 @@
+# zizmor (workflow-lint.yml) configuration.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
