@@ -110,13 +110,13 @@ SEND_RECONNECT_COOLDOWN = 2.0
 # gateway's address, port or password changed.
 SEND_AUTH_COOLDOWN = float(RECONNECT_PAUSE_FATAL)
 
-# Per-task active ``OWNCommandSession.connect()`` call ``(session, seq)`` so
-# ``_on_fatal_negotiation_error`` attributes a refusal strictly to the ``connect()``
-# running in the current task (never to an overlapping ``connect()`` or a
-# concurrent ``test_connection()``).
-_ACTIVE_CONNECT: contextvars.ContextVar[tuple[OWNCommandSession, int] | None] = (
-    contextvars.ContextVar("_ACTIVE_CONNECT", default=None)
-)
+# Per-task active ``OWNCommandSession.connect()`` call ``(session, seq, target_cell)``
+# so endpoint/password snapshots and fatal negotiation refusals are attributed
+# strictly to the ``connect()`` running in the current task (never to an
+# overlapping ``connect()`` or a concurrent ``test_connection()``).
+_ACTIVE_CONNECT: contextvars.ContextVar[
+    tuple[OWNCommandSession, int, list[tuple[object, object, object] | None]] | None
+] = contextvars.ContextVar("_ACTIVE_CONNECT", default=None)
 
 
 class OWNCommandSession(OWNSession):
@@ -140,10 +140,10 @@ class OWNCommandSession(OWNSession):
         self._send_lock = asyncio.Lock()
         self._last_reconnect_failure: float | None = None
         # The reason of the last connect() the gateway refused for good and
-        # the address, port and password the gateway object held when the
-        # refusal became known; ``send()``
-        # reports it without logging in again until SEND_AUTH_COOLDOWN has
-        # passed, connect() succeeds, or one of the three changes.
+        # the dialed address, port and snapshotted password of that attempt;
+        # ``send()`` reports it without logging in again until
+        # SEND_AUTH_COOLDOWN has passed, connect() succeeds, or one of the
+        # three changes.
         self._refused_login_reason: str | None = None
         self._refused_login_target: tuple[object, object, object] | None = None
         # Number of the latest connect() started on this session.
@@ -168,11 +168,12 @@ class OWNCommandSession(OWNSession):
             and self._refused_login_target != self._login_target()
         ):
             self._clear_refused_login()
-        token = _ACTIVE_CONNECT.set((self, seq))
+        target_cell: list[tuple[object, object, object] | None] = [None]
+        token = _ACTIVE_CONNECT.set((self, seq, target_cell))
         try:
             result = await super().connect(raise_on_error=raise_on_error)
         except OWNError as error:
-            self._hold_refused_login(error.reason, seq)
+            self._hold_refused_login(error.reason, seq, target_cell[0])
             raise
         finally:
             _ACTIVE_CONNECT.reset(token)
@@ -180,8 +181,23 @@ class OWNCommandSession(OWNSession):
             if seq == self._connect_seq:
                 self._clear_refused_login()
         elif isinstance(result, Mapping):
-            self._hold_refused_login(result.get("Message"), seq)
+            self._hold_refused_login(result.get("Message"), seq, target_cell[0])
         return result
+
+    def _record_negotiation_target(
+        self, host: object, port: object, password: object
+    ) -> None:
+        """Record the dialed endpoint and password in this ``connect()``'s task-local cell."""
+        active = _ACTIVE_CONNECT.get()
+        if active is not None and active[0] is self:
+            active[2][0] = (host, port, password)
+
+    def _record_negotiation_password(self, password: object) -> None:
+        """Update this ``connect()``'s task-local target with the password used on the wire."""
+        active = _ACTIVE_CONNECT.get()
+        if active is not None and active[0] is self and active[2][0] is not None:
+            host, port, _ = active[2][0]
+            active[2][0] = (host, port, password)
 
     def _on_fatal_negotiation_error(self, reason: str, error: OWNError) -> None:
         """Record the hold before user callbacks run and before ``connect()`` yields to close streams.
@@ -191,7 +207,7 @@ class OWNCommandSession(OWNSession):
         """
         active = _ACTIVE_CONNECT.get()
         if active is not None and active[0] is self:
-            self._hold_refused_login(reason, active[1])
+            self._hold_refused_login(reason, active[1], active[2][0])
 
     def _notify_auth_error(self, error: OWNAuthError) -> None:
         """Clear ``_ACTIVE_CONNECT`` across auth callbacks so spawned tasks do not inherit it.
@@ -221,17 +237,25 @@ class OWNCommandSession(OWNSession):
             return None
         return (self._gateway.address, self._gateway.port, self._gateway.password)
 
-    def _hold_refused_login(self, reason: object, seq: int) -> None:
+    def _hold_refused_login(
+        self,
+        reason: object,
+        seq: int,
+        target: tuple[object, object, object] | None = None,
+    ) -> None:
         """Start the SEND_AUTH_COOLDOWN hold when ``reason`` is a login refused for good, once, and only for the latest ``connect()`` (``seq``).
 
-        The hold records the address, port and password the gateway object holds when the refusal becomes known.
+        The hold records the dialed endpoint and password snapshotted for this
+        ``connect()`` (falling back to ``_login_target()`` when negotiation did not start).
         """
         if seq != self._connect_seq or self._refused_login_seq == seq:
             return
         if isinstance(reason, str) and reason in _FATAL_NEGOTIATION_ERRORS:
             self._last_reconnect_failure = time.monotonic()
             self._refused_login_reason = reason
-            self._refused_login_target = self._login_target()
+            self._refused_login_target = (
+                target if target is not None else self._login_target()
+            )
             self._refused_login_seq = seq
 
     @classmethod
@@ -552,7 +576,7 @@ class OWNCommandSession(OWNSession):
             # socket and reopening below is not a replay. The same holds when
             # the gateway sent something before closing (an F461 2.0.11 sends
             # ``*#*0##`` 1 ms before its FIN).
-            if self._peer_closed():
+            if not self._negotiating and self._peer_closed():
                 self._logger.debug(
                     "%s Command session was closed by the gateway while idle; "
                     "reopening it before `%s`.",
@@ -561,7 +585,11 @@ class OWNCommandSession(OWNSession):
                 )
                 await self._close_streams()
 
-            if self._stream_reader is None or self._stream_writer is None:
+            if (
+                self._stream_reader is None
+                or self._stream_writer is None
+                or self._negotiating
+            ):
                 now = time.monotonic()
                 refused_reason = self._refused_login_reason
                 if (
@@ -598,7 +626,7 @@ class OWNCommandSession(OWNSession):
                     # then fails without a login (gateway unreachable) would
                     # restart the 60 s under the old reason.
                     self._clear_refused_login()
-                if (
+                if self._negotiating or (
                     self._last_reconnect_failure is not None
                     and (now - self._last_reconnect_failure)
                     < SEND_RECONNECT_COOLDOWN
@@ -629,6 +657,7 @@ class OWNCommandSession(OWNSession):
                     or not result.get("Success", False)
                     or self._stream_reader is None
                     or self._stream_writer is None
+                    or self._negotiating
                 ):
                     msg = result.get("Message") if isinstance(result, Mapping) else None
                     if isinstance(msg, str) and msg in _FATAL_NEGOTIATION_ERRORS:
@@ -639,10 +668,12 @@ class OWNCommandSession(OWNSession):
                             reason="connection_unavailable",
                         )
                     # Do not re-arm cooldown or close a newer concurrent connect()'s live socket.
-                    if self._connect_seq <= seq_before + 1:
+                    if self._connect_seq <= seq_before + 1 and not self._negotiating:
                         self._last_reconnect_failure = time.monotonic()
-                        await self.close()
-                        self._last_error = err
+                        await self._close_streams()
+                        if self._connect_seq <= seq_before + 1:
+                            self._set_connected(False)
+                            self._last_error = err
                     self._logger.warning(
                         "%s Command session unavailable; message `%s` not sent.",
                         self._log_id,

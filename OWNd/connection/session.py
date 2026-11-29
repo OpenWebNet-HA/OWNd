@@ -164,6 +164,9 @@ class OWNSession:
         # True while connect() negotiates an attempt that a retry follows and
         # that is the first of its loop: see _negotiate_exchange().
         self._negotiation_close_is_routine = False
+        # Count of in-flight _negotiate() calls (connect() / test_connection())
+        # that have assigned streams and have not yet finished handshaking.
+        self._negotiating_count: int = 0
         self._connected = False
         # Enable OS-level TCP keepalive on the socket (event session only).
         self._tcp_keepalive = False
@@ -205,6 +208,11 @@ class OWNSession:
         return self._connected
 
     @property
+    def _negotiating(self) -> bool:
+        """True while any ``connect()`` or ``test_connection()`` call is mid-negotiation."""
+        return self._negotiating_count > 0
+
+    @property
     def is_open(self) -> bool:
         """True while the session holds an open socket (both streams set).
 
@@ -212,8 +220,9 @@ class OWNSession:
         the consumer-facing negotiated state and deliberately does not flap
         while an internal reconnect recycles the socket. So ``is_connected``
         may read ``True`` with ``is_open`` ``False`` mid-reconnect, and the
-        other way round during negotiation. The streams are what ``send()``
-        checks before deciding to reopen the session.
+        other way round during negotiation (while ``_negotiating`` is
+        ``True``). The streams and ``_negotiating`` are what ``send()``
+        checks before writing or deciding to reopen the session.
         """
         return self._stream_reader is not None and self._stream_writer is not None
 
@@ -240,6 +249,14 @@ class OWNSession:
 
     def _on_fatal_negotiation_error(self, reason: str, error: OWNError) -> None:
         """Hook invoked synchronously on any fatal negotiation error before closing streams."""
+
+    def _record_negotiation_target(
+        self, host: object, port: object, password: object
+    ) -> None:
+        """Hook recording the dialed endpoint and password for the current ``connect()``."""
+
+    def _record_negotiation_password(self, password: object) -> None:
+        """Hook updating the current ``connect()`` target with the password used on the wire."""
 
     def _apply_tcp_keepalive(self) -> None:
         """Enable OS-level TCP keepalive on the current socket (best-effort).
@@ -378,7 +395,11 @@ class OWNSession:
 
         try:
             try:
-                result = await self._negotiate()
+                self._negotiating_count += 1
+                try:
+                    result = await self._negotiate()
+                finally:
+                    self._negotiating_count -= 1
                 if not result.get("Success"):
                     err = _negotiation_error_to_exception(result.get("Message"))
                     self._last_error = err
@@ -472,21 +493,27 @@ class OWNSession:
             # follows, keep their WARNING.
             routine_close = False
             try:
+                host, port = self._gateway.address, self._gateway.port
                 # Bound the connect: open_connection has no timeout of its own.
                 (
                     self._stream_reader,
                     self._stream_writer,
                 ) = await asyncio.wait_for(
-                    asyncio.open_connection(self._gateway.address, self._gateway.port),
+                    asyncio.open_connection(host, port),
                     timeout=CONNECT_TIMEOUT,
                 )
                 self._apply_tcp_keepalive()
+                self._record_negotiation_target(
+                    host, port, self._gateway.password
+                )
+                self._negotiating_count += 1
                 self._negotiation_close_is_routine = (
                     retry_count == 0 and max_attempts > 1
                 )
                 try:
                     result = await self._negotiate()
                 finally:
+                    self._negotiating_count -= 1
                     self._negotiation_close_is_routine = False
                 if result.get("Success"):
                     self._last_error = None
@@ -644,9 +671,11 @@ class OWNSession:
         assert self._gateway is not None
         assert self._stream_reader is not None and self._stream_writer is not None
 
-        if self._gateway.password is not None and not (
-            isinstance(self._gateway.password, str)
-            and self._gateway.password.isascii()
+        password = self._gateway.password
+        self._record_negotiation_password(password)
+
+        if password is not None and not (
+            isinstance(password, str) and password.isascii()
         ):
             self._logger.error(
                 "%s Invalid OpenWebNet password: expected ASCII characters only.",
@@ -714,7 +743,7 @@ class OWNSession:
                     self._log_id,
                     resulting_message,
                 )
-                if self._gateway.password is None:
+                if password is None:
                     error = True
                     error_message = "password_required"
                     self._logger.warning(
@@ -743,7 +772,7 @@ class OWNSession:
                         client_random_string_rb = self._hex_string_to_int_string(
                             hmac.new(key=key.encode(), digestmod=method).hexdigest()
                         )
-                        hashed_password = f"*#{client_random_string_rb}*{self._encode_hmac_password(method=method, password=self._gateway.password, nonce_a=server_random_string_ra, nonce_b=client_random_string_rb)}##"  # pylint: disable=line-too-long
+                        hashed_password = f"*#{client_random_string_rb}*{self._encode_hmac_password(method=method, password=password, nonce_a=server_random_string_ra, nonce_b=client_random_string_rb)}##"  # pylint: disable=line-too-long
                         self._logger.debug(
                             "%s Sending %s session password.",
                             self._log_id,
@@ -764,7 +793,7 @@ class OWNSession:
                             hmac_response = resulting_message.nonce
                             expected_response = self._decode_hmac_response(
                                 method=method,
-                                password=self._gateway.password,
+                                password=password,
                                 nonce_a=server_random_string_ra,
                                 nonce_b=client_random_string_rb,
                             )
@@ -825,8 +854,8 @@ class OWNSession:
                     "%s Received nonce: `%s`", self._log_id, resulting_message
                 )
                 nonce = resulting_message.nonce
-                if self._gateway.password is not None:
-                    if not self._gateway.password.isdecimal():
+                if password is not None:
+                    if not password.isdecimal():
                         error = True
                         error_message = "password_error"
                         self._logger.error(
@@ -834,7 +863,7 @@ class OWNSession:
                             self._log_id,
                         )
                     else:
-                        hashed_password = f"*#{self._get_own_password(self._gateway.password, nonce)}##"  # pylint: disable=line-too-long
+                        hashed_password = f"*#{self._get_own_password(password, nonce)}##"  # pylint: disable=line-too-long
                         self._logger.debug(
                             "%s Sending %s session password.",
                             self._log_id,
