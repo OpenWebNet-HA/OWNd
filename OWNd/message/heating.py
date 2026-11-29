@@ -306,17 +306,18 @@ def who4_bt_termo_crash_reason(frame: object) -> str | None:
                 )
         elif dim_num == 7 and len(values) >= 2:
             # C atoi("") and atoi("abc") return 0, which matches M=0 in bt_termo's
-            # #7 handler (0x90b0 -> 0x55f0(1)/0x55f0(31) -> whatArgN(2)).
+            # #7 handler (0x90b0): signed M <= 3 and (F <= 5 or F in {31, 32}),
+            # then 0x55f0(atoi(sprintf("%d%d", M, F))) calls whatArgN(2) for
+            # codes {1, 11, 21, 31} (including signed negative F like M=1, F=-1 -> "1-1" -> 1).
             m_val = _c_atoi(values[0])
             if m_val is None:
                 m_val = 0
             f_val = _c_atoi(values[1])
             if (
-                f_val is not None
-                and (
-                    (m_val in (0, 1, 2, 3) and f_val == 1)
-                    or (m_val == 0 and f_val == 31)
-                )
+                m_val <= 3
+                and f_val is not None
+                and (f_val <= 5 or f_val in (31, 32))
+                and _c_atoi(f"{m_val}{f_val}") in (1, 11, 21, 31)
                 and (len(values) < 3 or not values[2].strip("# \t\r\n"))
             ):
                 return (

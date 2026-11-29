@@ -297,6 +297,7 @@ def test_p0_8_external_probe_unique_id(frame: str, expected_uid: str, expected_z
         ("*#4*1*#7*abc*31##", "CRASH-04"),
         ("*#4*1*#7**1##", "CRASH-04"),
         ("*#4*1*#7**31##", "CRASH-04"),
+        ("*#4*1*#7*1*-1##", "CRASH-04"),
     ],
 )
 def test_p1_9_bt_termo_crash_frames_refused(frame: str, tag: str) -> None:
@@ -336,6 +337,10 @@ def test_p1_9_bt_termo_crash_frames_refused(frame: str, tag: str) -> None:
         "*#1*11*#4*01##",
         "*1*1*11##",
         "*##",
+        "*#4##",
+        "*4*1##",
+        "*#4*1*#7##",
+        "*#4*1*#7*1*abc##",
     ],
 )
 def test_p1_9_valid_frames_not_refused(frame: str) -> None:
