@@ -578,6 +578,44 @@ async def test_event_close_while_get_next_blocked_does_not_resurrect_session() -
             assert session.is_connected is False
 
 
+@pytest.mark.asyncio
+async def test_event_get_next_close_during_reconnect_returns_immediately_without_pause() -> None:
+    """When ``close()`` aborts ``get_next()``'s disconnected reconnect attempt
+    (returning ``connection_closed``), ``get_next()`` must return ``None``
+    immediately without sleeping ``RECONNECT_PAUSE`` (10 s).
+    """
+    session = OWNEventSession(
+        gateway=_make_gateway(password=None, model="MH201"),
+        logger=MagicMock(),
+    )
+    in_neg = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def peer_wait_close(peer: socket.socket) -> None:
+        reader = _PeerFrameReader(peer)
+        assert await reader.recv_frame() == "*99*1##"
+        in_neg.set()
+        assert await asyncio.wait_for(loop.sock_recv(peer, 1024), timeout=2.0) == b""
+
+    async with stream_pair() as pair:
+        sleep_mock = AsyncMock()
+        with (
+            patch(OPEN, new=AsyncMock(return_value=pair[:2])),
+            patch("OWNd.connection.event_session.asyncio.sleep", new=sleep_mock),
+        ):
+            p_task = asyncio.create_task(peer_wait_close(pair[2]))
+            read_task = asyncio.create_task(session.get_next())
+            await in_neg.wait()
+
+            await session.close()
+            assert await asyncio.wait_for(read_task, timeout=2.0) is None
+            await p_task
+
+        sleep_mock.assert_not_awaited()
+        assert session.is_open is False
+        assert session.is_connected is False
+
+
 # ---------------------------------------------------------------------------
 # Finding 4a & 4b: Superseded connect() suppresses on_auth_error and stops retrying
 # ---------------------------------------------------------------------------

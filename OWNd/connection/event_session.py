@@ -186,12 +186,16 @@ class OWNEventSession(OWNSession):
                 self._log_id,
             )
             result = await self._reconnect_and_check_auth(raise_on_auth_error)
-            if self._stream_reader is None:
+            if self._stream_reader is None and not (
+                isinstance(result, Mapping)
+                and result.get("Message") == "connection_closed"
+            ):
                 # Still no stream: connect() gave up or failed fatally and
                 # returned IMMEDIATELY (its internal back-off only covers the
                 # transient retries). Pause here, otherwise the caller's read
                 # loop would re-enter this branch instantly and flood the
-                # gateway with connection attempts.
+                # gateway with connection attempts. Skip the pause when
+                # connect() was explicitly aborted by close() or superseded.
                 pause = (
                     RECONNECT_PAUSE_FATAL
                     if isinstance(result, Mapping)
