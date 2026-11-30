@@ -38,6 +38,7 @@ ORACLE = json.loads(
 )["verdicts"]
 
 FORWARDING_GATEWAYS = (
+    "3488",
     "F453",
     "F453AV",
     "F454",
@@ -142,6 +143,7 @@ def test_lock_and_unlock_oracle_bus_telegrams_and_mh202_echo(
         assert _bus_text(rows[gw]) == [f"$033200{expected_opcode}"]
     for gw in ("F460", "F461"):
         assert _bus_text(rows[gw]) == [f"$0033200{expected_opcode}"]
+    assert _bus_text(rows["3488"]) == [f"$1033200{expected_opcode}"]
     assert _bus_text(rows["MH202"]) == [f"$043200{expected_opcode}"]
 
     # MH202 echoes the WHO 14 frame on the event session.
@@ -165,7 +167,7 @@ def test_lock_and_unlock_oracle_bus_telegrams_and_mh202_echo(
         "MH200N",
         "MH202",
     }
-    assert nack_out_gateways == {"F460", "F461", "MyHomeServer1"}
+    assert nack_out_gateways == {"3488", "F460", "F461", "MyHomeServer1"}
 
 
 @pytest.mark.parametrize("iface", ["01", "02"])

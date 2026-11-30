@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import re
 
@@ -13,6 +14,7 @@ WHO_ALARM = 5
 WHO_DOOR_ENTRY = 6
 WHO_LOCK = 8
 WHO_INTERCOM = 8
+WHO_AUXILIARY = 9
 WHO_CEN = 15
 WHO_SOUND = 16
 WHO_SCENARIO = 17
@@ -25,9 +27,9 @@ DEFAULT_SUPPORTED_WHO = (
     WHO_AUTOMATION,
     WHO_LOAD_CONTROL,
     WHO_HEATING,
+    WHO_AUXILIARY,
     WHO_CEN,
     WHO_SOUND,
-    WHO_SCENARIO,
     WHO_ENERGY,
     WHO_SOUND_DIFFUSION,
     WHO_CEN_PLUS,
@@ -35,7 +37,7 @@ DEFAULT_SUPPORTED_WHO = (
 
 
 def parse_firmware_version(
-    version: str | tuple[int, ...] | list[int] | None,
+    version: str | int | Sequence[int | str] | None,
 ) -> tuple[int, ...]:
     """Parse and normalize firmware version into a comparable integer tuple.
 
@@ -87,14 +89,15 @@ class GatewayProfile:
     supports_native_transitions: bool = False
     supports_extended_frames: bool = False
     # How the command session treats frames that inject state for a virtual
-    # device. None means unverified: no capture or published oracle verdict
-    # exists for this family. Only F461Profile sets them, from live captures.
+    # device. None means unverified: no capture or firmware binary backtrace
+    # exists for this family.
     # Reply-form frames *#1*W*1*..##, *#2*W*10*..##, *#4*W*0*T##, *#13**D*..##.
     supports_dimension_response_injection: bool | None = None
     # WHO 4 Dimension #0 temperature writes (*#4*W*#0*TTTT##).
     supports_who4_command_injection: bool | None = None
-    # WHO 18 reply-form frames (*#18*W*DIM*VAL##). True means acknowledged on
-    # the command session, not that the value is shown to reach the bus.
+    # WHO 18 reply-form frames (*#18*W*DIM*VAL##). False on all Linux
+    # bt_supervisione gateways: they parse them as 233 READ requests and
+    # discard the payload value (or NACK DIM 52/1200).
     supports_who18_response_injection: bool | None = None
     # WHO 4 thermoregulation request capabilities (None = unverified; True/False
     # from own-firmware-oracle suites and live hardware traces):
@@ -112,6 +115,32 @@ class GatewayProfile:
     supported_who: tuple[int, ...] = DEFAULT_SUPPORTED_WHO
     extra_features: tuple[str, ...] = ()
     firmware_version: str | None = field(default=None, kw_only=True)
+    # Authentication label shown when supports_hmac is True ("HMAC-SHA2" for
+    # *98*2## SHA-256 gateways; "HMAC-SHA1" for F455 which implements *98*1## only).
+    # None when supports_hmac is False.
+    hmac_algorithm: str | None = field(default=None, kw_only=True)
+    # True when firmware ships ForceHMAC=1 and rejects legacy OPEN fallback for
+    # remote non-whitelisted clients (MyHomeServer1, 3488, F460, F461).
+    forces_hmac: bool = field(default=False, kw_only=True)
+    # Serial baud rate for direct UART/USB interfaces (default_port == 0), e.g.
+    # 115200 bps 8N1 on L4686SDK; None for TCP/IP Ethernet gateways.
+    default_baudrate: int | None = field(default=None, kw_only=True)
+    # True when WHO 2 UP/DOWN (*2*1/*2*2) emits a pre-move STOP (12 0A / *2*0*)
+    # before the move command; False when the firmware sends only the move frame.
+    emits_cover_pre_move_stop: bool | None = field(default=None, kw_only=True)
+    # Subsystems listed in supported_who that the firmware delivers on the event
+    # session (SCS -> OWN) but rejects on standard TCP:20000 command TX
+    # (OWN -> SCS), e.g. WHO 8 on Gen 1 bt_vct (<chi>6.7</chi>), WHO 8 on 3488
+    # (cfg/openserver HlsNeeded=8 requires LCM/mTLS X.509, not *98*2## HMAC),
+    # and WHO 15 on bare-metal MH201.
+    rx_only_who: tuple[int, ...] = field(default=(), kw_only=True)
+    # WHO codes blocked by openserver BlockWho=... for non-127.0.0.1 TCP clients
+    # (e.g. F460 020012 cfg/openserver:36 blocks 0,1,2,4,9,14,15,18,22,29).
+    remote_blocked_who: tuple[int, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.supports_hmac and self.hmac_algorithm is None:
+            object.__setattr__(self, "hmac_algorithm", "HMAC-SHA2")
 
     @property
     def max_workers(self) -> int:
@@ -149,6 +178,8 @@ class GatewayProfile:
     @property
     def keepalive_summary(self) -> str:
         """Formatted keepalive interval string."""
+        if self.default_port == 0:
+            return "N/A (serial)"
         if self.event_keepalive_interval is not None:
             return f"{int(self.event_keepalive_interval)} s"
         return "OS TCP only"
@@ -164,7 +195,7 @@ class GatewayProfile:
         if not self.auth_measured:
             features.append("Auth unmeasured")
         elif self.supports_hmac:
-            features.append("HMAC-SHA2")
+            features.append(self.hmac_algorithm or "HMAC-SHA2")
         elif self.requires_password:
             features.append("Legacy password auth")
         if self.supports_native_transitions:
@@ -172,10 +203,12 @@ class GatewayProfile:
         if self.supports_extended_frames:
             features.append("Extended frames")
         if self.supports_who(WHO_SOUND) or self.supports_audio:
-            if self.audio_measured:
+            if not self.audio_measured:
+                features.append("Sound unmeasured")
+            elif self.supports_who(WHO_SOUND):
                 features.append("Sound system (WHO 16)")
             else:
-                features.append("Sound unmeasured")
+                features.append("Sound diffusion (WHO 22)")
         if self.supports_who(WHO_ALARM):
             features.append("Burglar alarm (WHO 5)")
         features.extend(self.extra_features)
@@ -184,6 +217,32 @@ class GatewayProfile:
     def supports_who(self, who: int) -> bool:
         """Return whether the profile advertises a WHO subsystem."""
         return who in self.supported_who
+
+    def supports_who_tx(self, who: int, *, remote: bool = False) -> bool:
+        """Return whether standard command TX is supported for ``who``.
+
+        Excludes subsystems in ``rx_only_who`` (monitor/event-only on standard
+        TCP:20000) and, when ``remote=True``, subsystems in ``remote_blocked_who``
+        (blocked by ``openserver`` ``BlockWho`` for non-loopback LAN clients).
+        """
+        if who not in self.supported_who or who in self.rx_only_who:
+            return False
+        if remote and who in self.remote_blocked_who:
+            return False
+        return True
+
+    def supports_who_rx(self, who: int, *, remote: bool = False) -> bool:
+        """Return whether event/monitor RX is supported for ``who``.
+
+        Includes ``rx_only_who`` subsystems (emitted on monitor sessions even
+        when command TX is NACKed) and excludes ``remote_blocked_who`` when
+        ``remote=True`` (``BlockWho`` blocks both CMD and MONITOR remotely).
+        """
+        if who not in self.supported_who:
+            return False
+        if remote and who in self.remote_blocked_who:
+            return False
+        return True
 
     def supports_session_count(self, count: int) -> bool:
         """Return whether a command-session count is safe for this gateway."""
@@ -209,7 +268,7 @@ _DEFAULT_WITHOUT_CEN_PLUS = tuple(
 # 028206 image's bt_multi translates WHO 22 commands onto the bus
 # (sound-who22, ack/out), so supports_audio stays True and WHO 22 stays
 # listed; whether a live MyHomeServer1 3.87.x routes WHO 22 on a production
-# plant is not settled by this change (MyHOME's topology strips 22 on it).
+# plant depends on local bt_multi configuration (no longer stripped in MyHOME#1039).
 _WITHOUT_WHO16 = (WHO_SOUND,)
 
 # Firmware at which Legrand documents CEN+ on the F453AV (WHO 25 p. 13).
@@ -218,6 +277,38 @@ _F453AV_CEN_PLUS_FIRMWARE = (2, 1, 7)
 # Firmware generation at which physical H/L4684 captures show WHO 22 (bt_multi)
 # alongside WHO 16 (MyHOME#466 comment 6398442412: FW 6.0.11, distro 6.0.0).
 _H4684_WHO22_FIRMWARE = (6, 0, 0)
+
+
+class F450Profile(GatewayProfile):
+    """The F450 BACnet / Thermoregulation gateway (``F450 020010``).
+
+    Binary backtrace and firmware oracle (``results/F450/020010/oracle/full/``):
+    - ``bacclient`` embeds the Gen 1b OpenWebNet server on TCP port 20000 (legacy
+      OPEN password auth, no HMAC; ships an all-IPv4 whitelist in ``conf.xml.def``
+      by default, password required once restricted).
+    - Routes ONLY WHO 4 (Gen C ``bt_termo``: drops ``*#4*0##`` and ``*#4*Z*60##``,
+      forwards ``*#4*Z##``, ``*#4*Z*20##``, ``*#4*0#0*20##``, drops/truncates
+      ``#4#II``) and WHO 13 / 1001..1027 (``bt_device``).
+    - Ships no lighting, automation, load control, alarm, door entry, CEN/CEN+,
+      audio (WHO 16/22), scenario (WHO 17), or energy (WHO 18) translator.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            model_name="F450",
+            command_queue_delay=0.10,
+            supports_energy_instant_power=False,
+            supports_audio=False,
+            audio_measured=False,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
+            supports_general_heating_status=False,
+            supports_heating_actuator_status=True,
+            supports_heating_humidity_request=False,
+            supports_interface_zone_requests=False,
+            supported_who=(WHO_HEATING,),
+            extra_features=("BACnet/HVAC only (WHO 4 + 13/10xx)",),
+        )
 
 
 class F452Profile(GatewayProfile):
@@ -267,72 +358,73 @@ class F452VProfile(GatewayProfile):
 class F453Profile(GatewayProfile):
     """The F453 Web Server.
 
-    Verified by the firmware oracle (``F453 010100``, ``results/F453/010100/oracle/full/``)
-    and Legrand specifications:
-    - WHO 1 & 2 (Lighting & Automation): ``bt_fls`` translates all lighting and
-      automation requests onto the SCS bus.
-    - WHO 3 (Load Control): ``bt_energia`` translates all 9 WHO 3 force and
-      measurement requests onto the SCS bus (``energy-ts10.tsv``).
-    - WHO 4 (Thermoregulation): ``bt_H4690`` translates zone and central-unit
-      queries and commands. General ``*#4*0##`` emits point-to-point SCS queries
-      to non-existent zone 0 (``thermo-four-zone-central.tsv:41``,
-      ``findings/bt-termo.md`` QUIRK-15) and stalls with 0 replies on physical
+    Verified by binary backtrace, firmware oracle (``F453 010100``,
+    ``results/F453/010100/oracle/full/``), and Legrand specifications:
+    - WHO 0, 1, 2, 14 (TX-only; RX broken), 15 & 25: ``bt_luci`` translates
+      lighting, automation (emitting pre-move STOP on UP/DOWN), classic CEN,
+      and CEN+ / dry-contact frames (WHO_25.pdf p. 13).
+    - WHO 3 (Load Control): ``bt_energia`` translates all 9 WHO 3 requests.
+    - WHO 4 (Thermoregulation): Gen B ``bt_termo`` drops plain ``*#4*Z*20##``
+      and ``*#4*Z*60##``; general ``*#4*0##`` emits point-to-point SCS queries
+      to non-existent zone 0 (QUIRK-15) and stalls with 0 replies on physical
       plants, so ``supports_general_heating_status`` is ``False``.
-    - WHO 15 & 25 (CEN & CEN+): ``bt_cen`` translates both classic CEN and
-      CEN+ / dry-contact frames; also listed as YES in Legrand's WHO 25
-      specification (p. 13, https://developer.legrand.com/uploads/2019/12/WHO_25.pdf)
-      and WHO 15-25 specification (p. 24,
-      https://developer.legrand.com/uploads/2019/12/WHO_15-25.pdf).
-    - WHO 16 & 22 (Sound System): packages both ``bt_difson`` (answering
-      ``*#16*0*5##`` and 69 other WHO 16 requests with ``ack``/``out``) and
-      ``bt_multi`` (answering 60 WHO 22 requests with ``out``) in ``sound-ts08.tsv``
-      and ``sound-who22.tsv``.
-    - WHO 18 (Energy Management): packages ``bt_energy`` (answering ``*#18*51*51##``
-      with ``ack``/``out``) alongside the TiF453 Energy Management chapter (pp. 39-40,
-      https://www.bticino.be/sites/default/files/Service-en-support/software-en-schemas2/My%20Home/Tif453/TiF453%20Version2_0_07/Software_Manual_F453_EN.pdf).
+    - WHO 5 & 9 (Alarm & Auxiliary): ``bt_alarm`` routes ``<chi>5.9</chi>``
+      (read/status-only WHO 5).
+    - WHO 6 & 8 (Door Entry): Gen 1b ``bt_vct`` routes ``<chi>6.7</chi>``
+      (bidirectional WHO 6; asymmetric RX-only WHO 8 monitor calls).
+    - WHO 16 & 22 (Sound System): packages ``bt_difson`` (WHO 16) and
+      ``bt_multi`` (WHO 22). No ``bt_taskmanager`` (WHO 17 absent).
+    - WHO 18 (Energy Management): Gen 1A ``bt_supervisione`` supports DIM 113
+      active-power reads (lacks ``#1200`` push streaming); reply-form frames
+      are parsed as READ requests with payload discarded.
     - Authentication: ``openserver`` uses legacy OPEN password authentication
-      (no HMAC), matching the TiF453 user guide (p. 17, default 12345).
+      (no HMAC).
     """
 
     def __init__(self) -> None:
         super().__init__(
             model_name="F453",
             command_queue_delay=0.15,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            supported_who=(
+                *DEFAULT_SUPPORTED_WHO,
+                WHO_ALARM,
+                WHO_DOOR_ENTRY,
+                WHO_LOCK,
+            ),
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK,),
         )
 
 
 class F453AVProfile(GatewayProfile):
     """The F453AV Web Server (Legrand Arteor 573992).
 
-    Verified by the firmware oracle (``F453AV 030014``, ``results/F453AV/030014/oracle/full/``)
-    and Legrand specifications:
-    - WHO 25: Legrand's WHO 25 specification (p. 13,
-      https://developer.legrand.com/uploads/2019/12/WHO_25.pdf) and WHO 15-25
-      specification (p. 24, https://developer.legrand.com/uploads/2019/12/WHO_15-25.pdf)
-      list F453AV v1.0.19 as NO and F453AV / 573992 v2.1.7 as YES (verified on
-      ``030014`` via ``bt_cen``). Behaviour between those two versions is not
-      documented. Firmware below 2.1.7, or unknown firmware, is treated as
-      without CEN+; that is a conservative choice, not a documented threshold.
-    - WHO 3 & 18: ``bt_energia`` (WHO 3) and ``bt_energy`` (WHO 18) are both
-      packaged and verified in ``energy-ts10.tsv`` alongside the TiF453AV user
-      guide (pp. 39-40,
-      https://www.bticino.be/sites/default/files/Service-en-support/software-en-schemas2/My%20Home/TiF453AV/Version%203_0_64/Software_Manual_F453AV_EN.pdf).
-    - WHO 16 & 22: packages both ``bt_difson`` (answering ``*#16*0*5##`` and 69
-      other WHO 16 requests with ``ack``/``out``) and ``bt_multi`` (answering 58
-      WHO 22 requests with ``out``) in ``sound-ts08.tsv`` and ``sound-who22.tsv``.
-    - Authentication: ``openserver`` uses legacy OPEN password authentication
-      (no HMAC), matching the TiF453AV user guide (p. 18, default 12345).
+    Verified by binary backtrace, firmware oracle (``F453AV 030014``,
+    ``results/F453AV/030014/oracle/full/``), and Legrand specifications:
+    - WHO 0, 1, 2, 14 (TX-only; RX broken), 15 & 25: ``bt_luci`` translates
+      lighting, automation (emitting pre-move STOP on UP/DOWN), classic CEN,
+      and CEN+ (v1.0.19 NO, v2.1.7+ YES per WHO_25.pdf p. 13; verified on
+      ``030014``). Unknown / < 2.1.7 firmware conservatively omits WHO 25.
+    - WHO 3 & 18: ``bt_energia`` (WHO 3) and Gen 1B ``bt_supervisione``
+      (WHO 18, including ``#1200`` streaming; reply-form frames parsed as READs).
+    - WHO 5 & 9: ``bt_alarm`` connects to dedicated ``scsai:21001`` (read-only
+      WHO 5; omitted by the oracle target YAML but confirmed in live corpus).
+    - WHO 6 & 8: Gen 1b ``bt_vct`` routes ``<chi>6.7</chi>`` (bidirectional
+      WHO 6; asymmetric RX-only WHO 8 monitor calls — inbound ``*8*`` NACKed).
+    - WHO 16 & 22: packages ``bt_difson`` (WHO 16) and ``bt_multi`` (WHO 22).
+      No ``bt_taskmanager`` (WHO 17 absent).
     - WHO 4 (Thermoregulation): Gen B ``bt_termo`` drops plain ``*#4*Z*20##``
       and ``*#4*Z*60##``; general ``*#4*0##`` emits point-to-point SCS queries
       to non-existent zone 0 (``QUIRK-15``) and stalls with 0 replies on
       physical plants, so ``supports_general_heating_status`` is ``False``.
-    - WHO 7: Legrand's WHO 7 specification names the F453AV as its device
-      (p. 1, https://developer.legrand.com/uploads/2019/12/WHO_7.pdf). OWNd does
-      not model WHO 7, so it is not listed in ``supported_who``.
+    - Authentication: ``openserver`` uses legacy OPEN password authentication
+      (no HMAC).
     """
 
     def __init__(
@@ -348,32 +440,37 @@ class F453AVProfile(GatewayProfile):
         has_cen_plus = (
             parse_firmware_version(firmware_version) >= _F453AV_CEN_PLUS_FIRMWARE
         )
+        base_who = DEFAULT_SUPPORTED_WHO if has_cen_plus else _DEFAULT_WITHOUT_CEN_PLUS
         super().__init__(
             model_name="F453AV",
             firmware_version=fw_str,
             command_queue_delay=0.15,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            supported_who=(
-                DEFAULT_SUPPORTED_WHO if has_cen_plus else _DEFAULT_WITHOUT_CEN_PLUS
-            ),
+            supported_who=(*base_who, WHO_ALARM, WHO_DOOR_ENTRY, WHO_LOCK),
             extra_features=() if has_cen_plus else ("CEN+ documented from FW 2.1.7",),
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK,),
         )
 
 
 class F454Profile(GatewayProfile):
     """The F454 Web Server (Legrand 003598).
 
-    Verified by the firmware oracle (``F454 020051``, ``results/F454/020051/oracle/full/``)
-    and live hardware traces (``F454`` FW 1.0.34 in MyHOME#629, ``F454`` FW 2.0 in MyHOME#866):
-    packages ``openserver`` (HMAC-SHA2), ``bt_fls`` (WHO 1/2), ``bt_energia`` (WHO 3),
-    ``bt_H4690`` (WHO 4: drops ``*#4*0##`` and ``*#4*Z*60##``, expands ``*#4*Z##`` into four
-    SCS bus queries answered in ~1.3 s by both central-unit and standalone room thermostats,
-    and forwards ``*#4*Z*20##``), ``bt_cen`` (WHO 15/25), ``bt_difson`` (WHO 16, answering
-    ``*#16*0*5##`` and 69 other WHO 16 requests with ``ack``/``out``), ``bt_multi``
-    (WHO 22), and ``bt_energy`` (WHO 18).
+    Verified by binary backtrace, firmware oracle (``F454 020051``,
+    ``results/F454/020051/oracle/full/``), and live hardware traces (MyHOME#629,
+    #866): packages Gen 2 ``openserver`` (HMAC-SHA256), ``bt_luci`` (WHO 0/1/14/
+    15/25), ``coso`` (WHO 2 with pre-move STOP, WHO 9), ``bt_energia`` (WHO 3),
+    Gen C ``bt_termo`` (WHO 4: drops ``*#4*0##`` and ``*#4*Z*60##``, expands
+    ``*#4*Z##`` into 4 queries, forwards ``*#4*Z*20##``), dedicated ``cosoai``
+    on ``scsai:21001`` (WHO 5, confirmed in live corpus; omitted by oracle
+    YAML), Gen 2a ``bt_vct`` (bidirectional WHO 8 only, no WHO 6), ``bt_difson``
+    (WHO 16), ``bt_multi`` (WHO 22), and Gen 2B ``bt_supervisione`` (WHO 18;
+    reply-form frames parsed as READs). No ``bt_taskmanager`` (WHO 17 absent).
     """
 
     def __init__(self) -> None:
@@ -385,48 +482,42 @@ class F454Profile(GatewayProfile):
             supports_hmac=True,
             supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
+            emits_cover_pre_move_stop=True,
         )
 
 
 class F455Profile(GatewayProfile):
-    """The F455 Basic Gateway (0 035 94).
+    """The F455 Basic Gateway (Legrand 0 035 94, bare-metal STM32F407/417).
 
-    Entry-level IP gateway connecting an Ethernet LAN to a single SCS
-    automation/lighting bus (WHO 1, 2, 4, 18). Per official installer manual
-    RA00125AB ("Funzioni principali"):
-    - Funzioni gestite: Luci, Automazione, Termoregolazione, Gestione energia.
-    - Funzioni non gestite: Videocitofonia, Diffusione sonora (WHO 16/22),
-      Antintrusione (WHO 5), Gestione avanzata tapparelle (positioned covers),
-      Lighting, scenari avanzati.
-    - Hardware socket budget: max 5 simultaneous sockets. Defaults to 2 command
-      sessions (leaving headroom for the event session, reconnection overlap,
-      and the mobile app) with a ceiling of 4.
-    - Keepalive: no reconnect loop observed on firmware 1.0.86 with OS TCP
-      keepalive only (MyHOME#466).
-    - WHO 4 requests: the F455 is catalogued but not emulated in
-      own-firmware-oracle, so its flags rest on a physical F455 1.0.76 (MyHOME
-      ``tests/fixtures/traces/issue_466/F455_direct_requests_2026-11-06.jsonl``
-      and ``F455_direct_requests_zone3_2026-11-06.jsonl``):
-      - General status ``*#4*0##``: ACKed after 9.1 s with no frame on the
-        command session and none on the event session, in a run where zones 2
-        and 4 answered the reads of their temperature and setpoint in about
-        0.1 s, and again after 8.9 to 9.1 s with no frame in 15 direct sends
-        and at five Home Assistant starts on 2026-11-17 (MyHOME#932).
-        ``supports_general_heating_status`` is ``False``.
-      - Humidity ``*#4*Z*60##``: ``*#4*2*60##`` was NACKed in 19 ms with no
-        frame. ``supports_heating_humidity_request`` is ``False``.
-      - Zone status ``*#4*Z##``: measured, and left ``None`` for the caller's
-        policy. ``*#4*2##`` and ``*#4*4##`` were ACKed after 8.9 to 9.0 s, and
-        the five frames of each zone came on the event session.
-      - Actuator status: measured, and left ``None`` for the caller's policy.
-        The zone form ``*#4*Z*20##`` was NACKed in 2 to 18 ms, the actuator
-        form ``*#4*Z#1*20##`` was answered in about 0.09 s.
-      - ``supports_interface_zone_requests`` is unmeasured (``None``).
+    Verified by bare-metal firmware disassembly (``F455_1_1_2.bin``) and live
+    F455 1.0.76 plant captures (MyHOME#466, #932):
+    - Supported subsystems: WHO 0, 1 (native transitions, no RGB/CT), 2 (basic
+      0/1/2 with pre-move STOP, ignores DIM 10), 4 (no ``*#4*0##``, no DIM 60,
+      no ``#0`` write, no ``#4#II``, DIM 20 requires ``Z#A``), 9 (AUX), 13/1013
+      (local empty-WHERE; ``*#13**15*200##``), 18 (Energy), 25 (CEN+/dry
+      contact). WHO 14 is RX-only (TX absent -> NACK).
+    - Absent subsystems: WHO 3 (Load Control), 8 (Intercom), 15 (Classic CEN),
+      16 & 22 (Sound), 17 (Scenario Programmer), 24 (DALI).
+    - Partial / buggy subsystems left out of ``supported_who``: WHO 5 supports
+      status/DIM 30..33/WHAT 51 + RX only and stalls ~4 s on ``*#5*0##`` when
+      no alarm panel is present; WHO 6 TX has a return-code bug (``r4=0xFF``)
+      that NACKs ``*6*10*WHERE##`` even after enqueuing the SCS frame.
+    - Authentication: implements ``*98*1##`` HMAC-SHA1 (numeric passwords only)
+      and legacy OPEN numeric auth; ``*98*2##`` HMAC-SHA256 is NACKed.
+    - Socket budget: ``NUM_SOCKETS=16`` (~10–12 available after permanent
+      servers; ``listen(5)`` is only the accept backlog). Defaults to 2 command
+      sessions with a ceiling of 4.
+    - WHO 4 zone/actuator status: measured on live 1.0.76 and left ``None`` for
+      caller policy (``*#4*Z##`` waits 9 s on cmd; ``*#4*Z*20##`` NACKs while
+      ``*#4*0#0*20##`` and ``*#4*Z#N*20##`` succeed).
     """
 
     def __init__(self) -> None:
@@ -439,45 +530,130 @@ class F455Profile(GatewayProfile):
             supports_hmac=True,
             supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=False,
             supports_general_heating_status=False,
             supports_heating_humidity_request=False,
+            supports_interface_zone_requests=False,
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
-                WHO_LOAD_CONTROL,
                 WHO_HEATING,
-                WHO_CEN,
-                WHO_SCENARIO,
+                WHO_AUXILIARY,
                 WHO_ENERGY,
                 WHO_CEN_PLUS,
             ),
+            hmac_algorithm="HMAC-SHA1",
+            emits_cover_pre_move_stop=True,
+        )
+
+
+class F459Profile(GatewayProfile):
+    """The F459 Web Server (``F459 020105``, F454 successor; WHO 1013 code 65).
+
+    Verified by binary backtrace and firmware oracle (``results/F459/020105/``):
+    - Gen 3 ``openserver`` (``MaxClient=50``, HMAC-SHA256 ``*98*2##``), Gen C2
+      ``bt_luci`` (WHO 0/1/14/15/25 with native transitions and extended frames),
+      ``coso`` (WHO 2 with pre-move STOP, WHO 9), ``bt_energia`` (WHO 3),
+      Gen C ``bt_termo`` (WHO 4: drops ``*#4*0##``, forwards ``*#4*Z##``,
+      ``*#4*Z*20##``, ``*#4*0#0*20##``, and adds ``DIM 60`` humidity),
+      dedicated ``cosoai`` on ``scsai:21001`` (WHO 5), Gen 2b ``bt_vct``
+      (bidirectional WHO 8 only, no WHO 6), ``bt_difson`` (WHO 16 — shipped and
+      routed in ``stack_open.xml:94-98,177-182``, verified in oracle),
+      ``bt_multi`` (WHO 22), and Gen 2C ``bt_supervisione`` (WHO 18;
+      reply-form frames parsed as READs). No ``bt_taskmanager`` (WHO 17 absent).
+    - ``supports_heating_zone_status`` stays ``None`` until a physical F459
+      plant capture verifies ``*#4*Z##`` latency.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            model_name="F459",
+            max_command_sessions=4,
+            max_queue_size=250,
+            event_keepalive_interval=90,
+            supports_hmac=True,
+            auth_measured=True,
+            audio_measured=True,
+            supports_audio=True,
+            supports_native_transitions=True,
+            supports_extended_frames=True,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
+            supports_general_heating_status=False,
+            supports_heating_actuator_status=True,
+            supports_heating_humidity_request=True,
+            supports_interface_zone_requests=False,
+            supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
+            emits_cover_pre_move_stop=True,
+        )
+
+
+class F460Profile(GatewayProfile):
+    """The F460 MyHOME_Up server (``F460 020012``, AArch64 / ARM64).
+
+    Binary backtrace proves 0 instruction differences vs ``F461 020011`` across
+    ``openserver``, ``bt_luci``, ``bt_termo``, ``bt_device``, ``bt_supervisione``,
+    ``bt_multi``, and ``coso`` (``ForceHMAC=1``, no WHO 3/5/6/8/16/17).
+    CRITICAL CONFIG DIFFERENCE: ``F460 020012`` ``cfg/openserver:36`` sets
+    ``BlockWho=0,1,2,9,4,14,15,18,22,29``, blocking those WHOs on BOTH inbound
+    CMD (``*#*0##``) and outbound MONITOR for non-``127.0.0.1`` LAN clients
+    (bypassed by loopback ``127.0.0.1`` in the emulator). Recorded in
+    ``remote_blocked_who`` while ``supported_who`` reflects the shipped
+    translators.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            model_name="F460",
+            max_command_sessions=4,
+            command_queue_delay=0.05,
+            max_queue_size=250,
+            event_keepalive_interval=90,
+            audio_measured=False,
+            supports_hmac=True,
+            supports_native_transitions=True,
+            supports_extended_frames=True,
+            supports_dimension_response_injection=False,
+            supports_who4_command_injection=True,
+            supports_who18_response_injection=False,
+            supports_general_heating_status=False,
+            supports_heating_zone_status=True,
+            supports_heating_actuator_status=True,
+            supports_heating_humidity_request=True,
+            supports_interface_zone_requests=False,
+            supported_who=tuple(
+                w
+                for w in DEFAULT_SUPPORTED_WHO
+                if w != WHO_LOAD_CONTROL and w not in _WITHOUT_WHO16
+            ),
+            extra_features=("Remote BlockWho on fw 2.0.12",),
+            forces_hmac=True,
+            emits_cover_pre_move_stop=True,
+            remote_blocked_who=(0, 1, 2, 4, 9, 14, 15, 18, 22, 29),
         )
 
 
 class F461Profile(GatewayProfile):
     """The F461 server gateway stack (AArch64 / ARM64).
 
-    Subsystems:
-    - WHO 3 (Load Control): Like MyHomeServer1 and F460, F461 firmware
-      (`020011`) does not package the ``bt_energia`` translator and strictly
-      NACKs all WHO 3 requests without bus activity (`results/F461/020011/oracle/full/energy-ts10.tsv`).
-      WHO 3 is therefore excluded from ``supported_who``.
-    - WHO 16 (Sound System): refused (no ``bt_difson``, every WHO 16 frame
-      nack/silent in the oracle and on a live plant; see ``_WITHOUT_WHO16``).
-      WHO 22 is listed because the emulated image translates it onto the bus
-      (``sound-who22``); live routing on production plants is not measured
-      here.
+    Subsystems (verified by binary backtrace, oracle ``020011``, and live
+    F461 2.0.11 plant captures):
+    - ``openserver`` sets ``ForceHMAC=1`` (HMAC-SHA256 ``*98*2##`` mandatory
+      for remote non-whitelisted clients).
+    - WHO 3, 5, 6, 8, 16, 17: omitted (no ``bt_energia``, ``cosoai``,
+      ``bt_vct``, ``bt_difson``, or ``bt_taskmanager``).
+    - WHO 22 is listed because ``bt_multi`` translates it onto the bus
+      (``sound-who22``); live routing remains unmeasured (``audio_measured=False``).
 
-    Injection flags, from the live F461 2.0.11 capture of 2026-10-18
-    (MyHOME ``tests/fixtures/traces/f461_live_2026-10-18``) and the plant
-    check in MyHOME#750 (comment 6277050571):
-    - Reply-form frames are not injected. ``*#1*08*1*150*0##`` and
-      ``*#2*25*10*10*50*0*0##`` are NACKed; ``*#4*2*0*0999##`` and
-      ``*#13**0*22*51*00*999##`` are answered as reads with the real zone 2
-      temperature and the gateway's own time.
-    - ``*#4*50*#0*0215##`` is ACKed (0.155 s).
-    - ``*#18*51*113*450##``, ``*#18*51*51*12345##`` and ``*#18*51*54*320##``
-      are ACKed (1.27-1.40 s) with no event after the ACK.
+    Injection flags (live F461 2.0.11 + binary disassembly):
+    - Reply-form frames are not injected (``supports_dimension_response_injection=False``).
+    - ``*#4*W*#0*TTTT##`` translates onto SCS for plain zones 1..99
+      (``bt_termo:0x7cd4``, ``supports_who4_command_injection=True``).
+    - WHO 18 reply-form frames (``*#18*51*113*450##``, ``*#18*51*51*12345##``,
+      ``*#18*51*54*320##``) are NOT injected: ``bt_supervisione``
+      (``0x9438..0x95f4``) parses them as ``233`` READ requests, discards the
+      payload value completely, and ACKs after its 1 s read timeout; DIM 52/1200
+      NACK outright (``supports_who18_response_injection=False``).
     """
 
     def __init__(self) -> None:
@@ -493,7 +669,7 @@ class F461Profile(GatewayProfile):
             supports_extended_frames=True,
             supports_dimension_response_injection=False,
             supports_who4_command_injection=True,
-            supports_who18_response_injection=True,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=True,
@@ -504,6 +680,8 @@ class F461Profile(GatewayProfile):
                 for w in DEFAULT_SUPPORTED_WHO
                 if w != WHO_LOAD_CONTROL and w not in _WITHOUT_WHO16
             ),
+            forces_hmac=True,
+            emits_cover_pre_move_stop=True,
         )
 
 
@@ -531,8 +709,9 @@ class MH200Profile(GatewayProfile):
     WHO 6 and 8 (video door entry) are listed because a live MH200 (firmware
     2.1.0, MyHOME#667) relayed ``*8*1#1#4*74##``, ``*8*9#1#4*73##`` and
     ``*6*9##`` from a 2-wire entrance panel. They are bus-level subsystems: a
-    plant without a door entry system never emits them. No other gateway
-    model has a capture either way, so they are not in ``DEFAULT_SUPPORTED_WHO``.
+    plant without a door entry system never emits them, and they are omitted
+    from ``DEFAULT_SUPPORTED_WHO`` because only models with a ``bt_vct`` /
+    door-entry translator carry them.
     """
 
     def __init__(self) -> None:
@@ -542,6 +721,8 @@ class MH200Profile(GatewayProfile):
             max_queue_size=100,
             event_keepalive_interval=90,
             supports_energy_instant_power=False,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
@@ -551,12 +732,16 @@ class MH200Profile(GatewayProfile):
                 WHO_AUTOMATION,
                 WHO_LOAD_CONTROL,
                 WHO_HEATING,
+                WHO_ALARM,
                 WHO_DOOR_ENTRY,
                 WHO_LOCK,
+                WHO_AUXILIARY,
                 WHO_CEN,
                 WHO_SOUND,
                 WHO_SCENARIO,
             ),
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK,),
         )
 
 
@@ -573,24 +758,17 @@ class MH200NProfile(GatewayProfile):
     1.1.8 (``010108``) ships ``bt_energia`` and translates all 9 WHO 3 force
     and measurement requests onto the SCS bus (``results/MH200N/010108/oracle/full/energy-ts10.tsv``).
 
-    WHO 6 and 8 are listed by family with the MH200, whose capture proves the
-    relay (see ``MH200Profile``). Nothing has been captured on an MH200N itself;
-    its 1.1.8 image ships a ``bt_vct`` translator, which the firmware oracle
-    target does not run, so the oracle's WHO 8 NACKs for it are not evidence.
+    WHO 5 & 9: ``bt_alarm`` routes ``<chi>5.9</chi>`` (read-only WHO 5, 13 live
+    corpus frames).
+
+    WHO 6 & 8: Gen 1b ``bt_vct`` routes ``<chi>6.7</chi>`` (bidirectional WHO 6;
+    asymmetric RX-only WHO 8 monitor calls, verified in oracle).
 
     WHO 18 (Energy Management) is listed: a physical MH200N 1.1.8 answers
     ``*#18*51*51##`` with ``*#18*51*51*23791364##`` in 0.19 s and relays the
-    meters 51..57 (317 WHO 18 frames in four MyHOME captures, e.g.
-    ``tests/fixtures/traces/issue_466/myhome_sweep_MH200N_all_2026-09-25T14-40-10.json``),
-    and the ``010108`` image translates ``*#18*51*113##`` and ``*#18*51*51##``
-    onto the bus (``results/MH200N/010108/oracle/full/energy-ts10.tsv:24,27``,
-    ``ack``/``out``). 275 of those 317 frames are DIMENSION 113 (active power)
-    reports, so ``supports_energy_instant_power`` is the class default ``True``.
-    The WHO 18 translator of the ``010108`` image is ``bt_supervisione``
-    (``results/MH200N/010108/manifest.tsv:29``,
-    ``oracle/targets/MH200N/010108.yaml:52``), which the MH200 ``020102`` image
-    does not ship (it has ``bt_energia``, the WHO 3 translator:
-    ``oracle/targets/MH200/020102.yaml:54-55``).
+    meters 51..57 (317 WHO 18 frames in four MyHOME captures), and the ``010108``
+    image ships Gen 1B ``bt_supervisione`` (DIM 113 + ``#1200``; reply-form
+    frames parsed as READs).
     WHO 4 general status ``*#4*0##`` emits point-to-point SCS queries to
     non-existent zone 0 (``thermo-four-zone-central.tsv:41``,
     ``findings/bt-termo.md`` QUIRK-15) and stalls with 0 replies on physical
@@ -604,6 +782,8 @@ class MH200NProfile(GatewayProfile):
             max_queue_size=100,
             event_keepalive_interval=90,
             supports_audio=True,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
@@ -613,8 +793,10 @@ class MH200NProfile(GatewayProfile):
                 WHO_AUTOMATION,
                 WHO_LOAD_CONTROL,
                 WHO_HEATING,
+                WHO_ALARM,
                 WHO_DOOR_ENTRY,
                 WHO_LOCK,
+                WHO_AUXILIARY,
                 WHO_CEN,
                 WHO_SCENARIO,
                 WHO_ENERGY,
@@ -622,41 +804,82 @@ class MH200NProfile(GatewayProfile):
                 WHO_SOUND,
                 WHO_SOUND_DIFFUSION,
             ),
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK,),
         )
 
 
 class MH201Profile(GatewayProfile):
+    """The MH201 scenario programmer and gateway (bare-metal STM32F217).
+
+    Verified by bare-metal firmware disassembly (``MH201_3_6_44_signed.bin``)
+    and live MH201 3.3.6 / 3.6.43 captures (MyHOME#466, #932):
+    - Hard 4-socket TCP 20000 cap (plus 26-refusal MCU reboot watchdog) and
+      single-recv 50 B parser -> ``max_command_sessions=1`` is mandatory.
+    - Supported: WHO 0, 1 (native ``#1*L*S`` dimmer transitions verified at
+      ``0x0802d802`` + live F414 trace, no RGB/CT), 2 (standard + advanced
+      10..15 / DIM 10 / ``#11..#13``; emits NO pre-move STOP on UP/DOWN),
+      4 (no ``*#4*0##``, no DIM 60 humidity, no ``#0`` write, no ``#4#II``;
+      DIM 20 requires ``Z#N``/``0#0``), 9 (AUX), 13/1013 (local empty-WHERE
+      only), 14, 15 (RX-only: TX ``*15*`` NACKed), 17 (local scheduler),
+      18 (Energy), 25 (CEN+/dry contact).
+    - Absent (NACKed on TX, zero RX): WHO 3 (Load Control), 5 (Alarm),
+      6 & 8 (Door Entry), 16 & 22 (Sound — live 3.6.43 fast-NACKs ``*#16*0*5##``).
+    - WHO 4 actuator status: ``supports_heating_actuator_status`` intentionally
+      stays ``None`` for caller policy (matching ``F455Profile``): ``*#4*Z*20##``
+      NACKs while ``*#4*0#0*20##`` and ``*#4*Z#N*20##`` succeed, so callers use
+      ``*#4*0#0*20##`` and per-actuator reads rather than dropping all DIM 20 reads.
+    """
+
     def __init__(self) -> None:
         super().__init__(
             model_name="MH201",
             command_queue_delay=0.10,
             max_queue_size=100,
-            audio_measured=False,
+            supports_audio=False,
+            audio_measured=True,
+            supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=False,
             supports_general_heating_status=False,
+            supports_heating_humidity_request=False,
+            supports_interface_zone_requests=False,
+            supported_who=(
+                WHO_LIGHTING,
+                WHO_AUTOMATION,
+                WHO_HEATING,
+                WHO_AUXILIARY,
+                WHO_CEN,
+                WHO_SCENARIO,
+                WHO_ENERGY,
+                WHO_CEN_PLUS,
+            ),
             extra_features=("Clock diagnostics",),
+            emits_cover_pre_move_stop=False,
+            rx_only_who=(WHO_CEN,),
         )
 
 
 class MH202Profile(GatewayProfile):
-    """The MH202 scenario programmer and gateway.
+    """The MH202 scenario programmer and gateway (``MH202 010024``).
 
-    Hardware verified relaying the alarm bus (WHO 5) in MyHOME#564 (comment
-    5917195080): the capture is a status dump of a disarmed panel (*5*1*0##,
-    *5*9*0##) and its zone states (WHAT 11/18). WHO 5 here means reading the
-    alarm: the plant owner reports the central unit rejects SCS arm/disarm from
-    any gateway and arms through WHO 9 AUX frames instead (see OWNAlarmCommand).
-
-    WHO 16 stays listed although the firmware oracle (MH202 010024) refuses
-    every WHO 16 command: a live MH202 with an F441M matrix relays WHO 16
-    state frames (``*#16*41*1*1##``, ``*#16*41*1*6##``; MyHOME#669 trace),
-    and ``supported_who`` also decides which gateway owns those events.
-
-    WHO 4 per-zone status queries (``*#4*Z##``) are acknowledged by the
-    firmware oracle (``MH202 010024`` returns ``ack/out``, putting the 4 SCS
-    queries on the bus) and confirmed live on hardware (``MH202`` FW 1.0 in
-    MyHOME#866 comment 6641631764, answering all 5 frames across zones 1..5
-    in 160–250 ms).
+    Verified by binary backtrace, firmware oracle, and live captures
+    (MyHOME#564, #669, #866):
+    - WHO 1 & 2: ``coso`` supports native ``#1*L*S`` dimmer transitions
+      (``lights-level.tsv:20-24``) and extended frames; WHO 2 emits NO pre-move
+      STOP on UP/DOWN.
+    - WHO 4: ``coso`` ``libplug_thermo_tr.so`` drops ``*#4*0##``, ``*#4*Z*20##``,
+      ``*#4*Z*60##``, and ``#4#II``; answers ``*#4*Z##`` in 160–250 ms live.
+    - WHO 5 (Alarm): ``coso`` alarm plugins (status dump verified in MyHOME#564).
+    - WHO 6 & 8 (Door Entry): Gen 1b ``bt_vct`` routes ``<chi>6.7</chi>``
+      (bidirectional WHO 6; asymmetric RX-only WHO 8 calls, verified in oracle
+      and live in ``mh202_sound_intercom_ducking``).
+    - WHO 16 & 22 (Sound): ships and routes ``home/bticino/bin/bt_difson``
+      (``<chi>16</chi>`` in ``stack_open.xml:89-93,124-129``; verified in oracle
+      and 56 live WHO 16 frames in ``mh202_sound_intercom_ducking``) alongside
+      ``coso`` ``libplug_multi_*`` (WHO 22).
+    - WHO 17: ships ``bt_taskmanager_v2``.
+    - WHO 18: Gen 2A ``bt_supervisione`` (reply-form frames parsed as READs).
     """
 
     def __init__(self) -> None:
@@ -664,15 +887,26 @@ class MH202Profile(GatewayProfile):
             model_name="MH202",
             max_command_sessions=2,
             command_queue_delay=0.10,
-            audio_measured=False,
+            audio_measured=True,
             supports_hmac=True,
+            supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM),
+            supported_who=(
+                *DEFAULT_SUPPORTED_WHO,
+                WHO_ALARM,
+                WHO_DOOR_ENTRY,
+                WHO_LOCK,
+                WHO_SCENARIO,
+            ),
+            emits_cover_pre_move_stop=False,
+            rx_only_who=(WHO_LOCK,),
         )
 
 
@@ -705,24 +939,21 @@ class H4684Profile(GatewayProfile):
     """The H4684 colour touch screen family (H4684, H/L4684, L4684, N4684, NT4684, LGRH4684).
 
     Two firmware generations are evidenced:
-    1. Emulated H4684 firmware 2.0.54 in the 22-suite firmware oracle
-       (``*#13**15*13##``, ``*#13**16*2*0*54##``, ``*#13**23*2*0*5##``,
-       ``*#13**24*3*0*0##``, ``*#1013**1*19##``):
-       - Ships ``bt_autom``, ``bt_termoreg``, ``bt_energia`` and ``bt_difson``
-         (WHO 1, 2, 3, 4, 15, 16, 18; ``*#16*0*5##`` answers ``ack``/``out`` in
-         ``sound-who16-source.tsv``), with legacy OPEN password authentication
-         in ``openserver``.
-       - Does not ship ``bt_multi`` or ``bt_supervisione``, and NACKs all WHO 17
-         (``scenario-who17``), WHO 22 (``sound-who22``), and WHO 25
-         (``who25-messages``) frames.
-    2. Physical H/L4684 firmware 6.0.11 (MyHOME#466 comment 6398442412: UPnP
-       ``modelName`` ``H/L4684``, ``*#13**15*23##``, ``*#13**16*6*0*11##``,
-       ``*#13**23*2*6*2##``, ``*#13**24*6*0*0##``):
-       - Ships ``bt_multi`` alongside ``bt_difson``, translating ``*#16*0*5##``
-         into dual-dialect WHO 16 and WHO 22 event-session inventory
-         (``*#22*3#1#1*12*0*10##``, ``*#22*2#1*12*1*4##``).
-       - Behaviour between 2.0.54 and 6.0.0 is uncaptured, so firmware below
-         6.0.0 or unknown firmware conservatively omits WHO 22.
+    1. Emulated H4684 firmware 2.0.54 in the firmware oracle and binary backtrace
+       (``*#13**15*13##``, ``*#13**16*2*0*54##``, ``*#1013**1*19##``):
+       - Ships ``bt_luci`` (WHO 0/1/2 [pre-move STOP]/14 [RX broken]/15),
+         ``bt_termo`` (WHO 4 Gen A), ``bt_energia`` (WHO 3), ``bt_alarm``
+         (WHO 5 writable 36/50 + WHO 9 RX/read-only: dead-code branch at
+         ``0x20077f4..0x2007810`` NACKs all ``*9*WHAT*WHERE##`` TX), ``bt_vct``
+         (WHO 6 bidirectional + WHO 8 RX-only), and ``bt_difson`` (WHO 16),
+         with legacy OPEN password auth in ``openserver``.
+       - Does NOT ship ``bt_supervisione`` (WHO 18: 0/62 oracle frames, 0 live
+         fw 6.0.11 frames), ``bt_taskmanager`` (WHO 17), ``bt_multi`` (WHO 22 on
+         2.x), or WHO 25.
+    2. Physical H/L4684 firmware 6.0.11 (MyHOME#466 comment 6398442412):
+       - Adds ``bt_multi`` (WHO 22) alongside ``bt_difson`` (WHO 16),
+         ``bt_alarm`` (WHO 5), and ``bt_vct`` (WHO 6). Firmware below 6.0.0 or
+         unknown firmware conservatively omits WHO 22.
     """
 
     def __init__(
@@ -740,9 +971,12 @@ class H4684Profile(GatewayProfile):
             WHO_AUTOMATION,
             WHO_LOAD_CONTROL,
             WHO_HEATING,
+            WHO_ALARM,
+            WHO_DOOR_ENTRY,
+            WHO_LOCK,
+            WHO_AUXILIARY,
             WHO_CEN,
             WHO_SOUND,
-            WHO_ENERGY,
         )
         has_who22 = (
             parse_firmware_version(firmware_version) >= _H4684_WHO22_FIRMWARE
@@ -750,6 +984,9 @@ class H4684Profile(GatewayProfile):
         super().__init__(
             model_name="H4684",
             firmware_version=fw_str,
+            supports_energy_instant_power=False,
+            supports_who4_command_injection=False,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
@@ -757,25 +994,26 @@ class H4684Profile(GatewayProfile):
             supported_who=(
                 (*base_who, WHO_SOUND_DIFFUSION) if has_who22 else base_who
             ),
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK, WHO_AUXILIARY),
         )
 
 
 class MyHomeServer1Profile(GatewayProfile):
     """The MyHomeServer1 (Eliot / Legrand Living Now gateway).
 
-    Subsystems:
-    - WHO 3 (Load Control): MyHomeServer1 firmware does not package the
-      ``bt_energia`` translator (unlike MH202, F454, and F459), so it strictly
-      NACKs all WHO 3 requests without bus activity (see own-firmware-oracle
-      findings/MyHomeServer1/energy-ts10.md). WHO 3 is therefore excluded from
-      ``supported_who``.
-    - WHO 16 (Sound System): refused (no ``bt_difson``, every WHO 16 frame
-      nack/silent in the oracle and on a live plant; see ``_WITHOUT_WHO16``).
-      WHO 22 is listed because the emulated 028206 image's ``bt_multi``
-      translates it onto the bus (``sound-who22``); whether a live
-      MyHomeServer1 3.87.x routes WHO 22 on a production plant is not
-      measured here (MyHOME#459 reports it discarded; MyHOME's topology
-      strips 22 on it).
+    Subsystems (binary backtrace ``028206`` + live captures):
+    - ``openserver`` sets ``ForceHMAC=1`` (HMAC-SHA256 ``*98*2##`` mandatory
+      for remote non-whitelisted clients).
+    - WHO 3, 5, 6, 8, 16, 17: omitted (no ``bt_energia``, ``cosoai``,
+      ``bt_vct``, ``bt_difson``, or ``bt_taskmanager``).
+    - WHO 4: Gen D ``bt_termo`` (protocol-identical to ``F461``; supports
+      ``#0`` temperature write injection on plain zones 1..99).
+    - WHO 18: Gen 3 ``bt_supervisione`` (reply-form frames parsed as READs,
+      payload discarded -> ``supports_who18_response_injection=False``).
+    - WHO 22 is listed because the emulated 028206 image's ``bt_multi``
+      translates it onto the bus (``sound-who22``, corroborated by fw 2.x
+      captures); whether live 3.87.x routes WHO 22 is unmeasured here.
     """
 
     def __init__(self) -> None:
@@ -789,6 +1027,8 @@ class MyHomeServer1Profile(GatewayProfile):
             supports_hmac=True,
             supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=True,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=True,
@@ -799,33 +1039,37 @@ class MyHomeServer1Profile(GatewayProfile):
                 for w in DEFAULT_SUPPORTED_WHO
                 if w != WHO_LOAD_CONTROL and w not in _WITHOUT_WHO16
             ),
+            forces_hmac=True,
+            emits_cover_pre_move_stop=True,
         )
 
 
 class Bticino3488Profile(GatewayProfile):
     """The BTicino 3488 HOMETOUCH 7" touch screen (SMARTDES / Legrand 067259).
 
-    Verified by the firmware oracle (``3488 030205``,
-    ``results/3488/030205/oracle/full/`` and ``findings/3488/README.md``):
-    - WHO 4 (Thermoregulation): ships the same Gen D ``bt_termo`` translator
-      stack as F461 / MyHomeServer1 (``findings/bt-termo.md``): refuses
-      ``*#4*0##`` (``trace-corpus.tsv:52``), forwards ``*#4*Z##``,
-      ``*#4*Z*20##``, ``*#4*0#0*20##``, ``*#4*Z*60##``, and ``*#4*0*60##``
-      (``thermo-zone-requests.tsv:16-38``), and drops or truncates ``#4#II``
-      interface suffixes.
-    - WHO 3, 16, 17: omitted (0/15 out in ``energy-ts10.tsv``, 0/77 out in
-      ``sound-who16-source.tsv``, 0/9 out in ``scenario-who17.tsv``).
-    - WHO 18, 22, 25: forwarded by ``bt_supervisione``, ``bt_multi``, and
-      ``bt_luci`` (``energy-ts10.tsv``, ``sound-who22.tsv``,
-      ``who25-messages.tsv``).
-    - Authentication: HMAC-SHA256 verified on live hardware (fw ``3.2.5``,
-      ``*98*2##`` handshake, ``ForceHMAC=1`` in ``findings/3488/README.md:61``);
-      live WHO 22 routing remains unmeasured (``audio_measured=False``).
-    - Command sessions: a live 3488 (fw ``3.2.5``) answered concurrent
-      ``*#13**15##`` / ``*#13**16##`` reads on two command sessions alongside an
-      open event session (2026-11-28), and ``openserver`` declares
-      ``MaxClient=50`` (``findings/3488/README.md:61``). Up to two command
-      sessions are allowed; one stays the default.
+    Verified by binary backtrace, firmware oracle (``3488 030205``,
+    ``results/3488/030205/oracle/full/``), and live fw ``3.2.5`` captures:
+    - WHO 1 & 2: Gen D2 ``bt_luci`` and Gen D ``coso`` (identical to ``F461``:
+      native transitions, extended frames, pre-move STOP on UP/DOWN).
+    - WHO 4 (Thermoregulation): Gen D ``bt_termo`` (protocol-identical to
+      ``F461`` / ``MyHomeServer1``: refuses ``*#4*0##``, forwards ``*#4*Z##``,
+      ``*#4*Z*20##``, ``*#4*0#0*20##``, ``*#4*Z*60##``, ``*#4*0*60##``,
+      supports ``#0`` write on plain zones 1..99, drops/truncates ``#4#II``).
+    - WHO 8 (Intercom): Gen 2c ``bt_vct`` registers ``client_02=bt_vct;0;4;8``
+      (plus ``bt_av_media`` WHO 7; no WHO 6), but ``cfg/openserver`` sets
+      ``HlsNeeded=8``, which checks BTicino's LCM / mTLS X.509 peer certificate
+      channel (``liblcm.so.1`` / ``SSL_get1_peer_certificate``) rather than
+      OpenWebNet ``*98*2##`` HMAC. Standard TCP:20000 clients (even after full
+      HMAC-SHA256 authentication) are NACKed on WHO 8 TX commands, so WHO 8 is
+      marked ``rx_only_who=(WHO_LOCK,)``.
+    - WHO 3, 5, 6, 16, 17: omitted.
+    - WHO 18, 22, 25: forwarded by Gen 3 ``bt_supervisione`` (reply-form frames
+      parsed as READs), ``bt_multi``, and ``bt_luci``.
+    - Authentication: ``ForceHMAC=1`` (HMAC-SHA256 ``*98*2##`` verified live on
+      fw ``3.2.5``); live WHO 22 routing remains unmeasured.
+    - Command sessions: live 3488 fw ``3.2.5`` answered concurrent reads on two
+      command sessions alongside an open event session (2026-11-28), and
+      ``openserver`` declares ``MaxClient=50``.
     """
 
     def __init__(self) -> None:
@@ -838,16 +1082,68 @@ class Bticino3488Profile(GatewayProfile):
             supports_audio=True,
             supports_native_transitions=True,
             supports_extended_frames=True,
+            supports_who4_command_injection=True,
+            supports_who18_response_injection=False,
             supports_general_heating_status=False,
             supports_heating_zone_status=True,
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            supported_who=tuple(
-                w
-                for w in DEFAULT_SUPPORTED_WHO
-                if w not in (WHO_LOAD_CONTROL, WHO_SOUND, WHO_SCENARIO)
+            supported_who=(
+                *tuple(
+                    w
+                    for w in DEFAULT_SUPPORTED_WHO
+                    if w not in (WHO_LOAD_CONTROL, WHO_SOUND)
+                ),
+                WHO_LOCK,
             ),
+            forces_hmac=True,
+            emits_cover_pre_move_stop=True,
+            rx_only_who=(WHO_LOCK,),
+        )
+
+
+class L4686SDKProfile(GatewayProfile):
+    """The L4686SDK / L4686USB (3559) serial/USB SCS interface (PIC18, fw ``1.20.1``).
+
+    Verified by bare-metal PIC18 disassembly (``4686SDK_012001.HEX``):
+    - Pure 115,200 8N1 UART serial link (no TCP port 20000, no WHO 99 session
+      negotiation, no password or HMAC auth; ``default_port=0``).
+    - Supported bidirectional: WHO 1 (native transitions + extended frames, no
+      RGB/CT), 2 (basic + DIM 10/``#11``; no pre-move STOP), 4 (no DIM 60, no
+      ``#0`` write, no ``#4#II``), 6 (buggy sync NACK + async ACK on 10/11/12),
+      9 (AUX), 13 (strict ``WHERE=0``; ``*#13*0*0##``/``*#13*0*1##`` broadcast
+      midnight/zero date onto SCS!), 16 (Sound v1), 18 (Energy), 23, 25 (CEN+).
+    - RX-only: WHO 0, 7, 14. Absent: WHO 3, 5, 8, 15, 17, 22, 24.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            model_name="L4686SDK",
+            default_port=0,
+            default_baudrate=115200,
+            requires_password=False,
+            supports_hmac=False,
+            auth_measured=True,
+            supports_audio=True,
+            audio_measured=True,
+            supports_native_transitions=True,
+            supports_extended_frames=True,
+            supports_who4_command_injection=False,
+            supports_heating_humidity_request=False,
+            supports_interface_zone_requests=False,
+            supported_who=(
+                WHO_LIGHTING,
+                WHO_AUTOMATION,
+                WHO_HEATING,
+                WHO_DOOR_ENTRY,
+                WHO_AUXILIARY,
+                WHO_SOUND,
+                WHO_ENERGY,
+                WHO_CEN_PLUS,
+            ),
+            extra_features=("USB/RS-232 serial (no TCP/WHO 99)",),
+            emits_cover_pre_move_stop=False,
         )
 
 
@@ -860,15 +1156,19 @@ _GENERIC = GenericGatewayProfile()
 
 _PROFILES = {
     "3488": Bticino3488Profile(),
+    "f450": F450Profile(),
     "f452": F452Profile(),
     "f452v": F452VProfile(),
     "f453": F453Profile(),
     "f453av": F453AVProfile(),
     "f454": F454Profile(),
     "f455": F455Profile(),
+    "f459": F459Profile(),
+    "f460": F460Profile(),
     "f461": F461Profile(),
     "h4684": H4684Profile(),
     "h4890": H4890Profile(),
+    "l4686sdk": L4686SDKProfile(),
     "mh200": MH200Profile(),
     "mh200n": MH200NProfile(),
     "mh201": MH201Profile(),
@@ -879,12 +1179,15 @@ _PROFILES = {
 CANONICAL_PROFILE_ORDER = (
     "myhomeserver1",
     "3488",
+    "f450",
     "f452",
     "f452v",
     "f453",
     "f453av",
     "f454",
     "f455",
+    "f459",
+    "f460",
     "f461",
     "h4684",
     "h4890",
@@ -892,6 +1195,7 @@ CANONICAL_PROFILE_ORDER = (
     "mh201",
     "mh200",
     "mh200n",
+    "l4686sdk",
 )
 
 
@@ -904,9 +1208,15 @@ CANONICAL_PROFILES: tuple[GatewayProfile, ...] = canonical_profiles()
 _ALIASES = {
     "mhs1": "myhomeserver1",
     "am4890": "h4890",
+    "hw4890": "h4890",
     "ln4890": "h4890",
     "ln4890a": "h4890",
     "4890": "h4890",
+    "067292": "h4890",
+    "67292": "h4890",
+    "573958": "h4890",
+    "078479": "h4890",
+    "78479": "h4890",
     "l4684": "h4684",
     "hl4684": "h4684",
     "hc4684": "h4684",
@@ -914,6 +1224,9 @@ _ALIASES = {
     "nt4684": "h4684",
     "lgrh4684": "h4684",
     "lgr4684": "h4684",
+    "h4684ip": "h4684",
+    "lgrf452": "f452",
+    "lgrmh200": "mh200",
     # Item numbers. MHCatalogue.db (MyHOME_Suite 3.5.38, fingerprinted in
     # OpenWebNet-Encyclopedia sources/manifest.yaml) gives each gateway a name
     # row and a number row sharing one EN_DEVICE.id_item: MH202/003535 (1902),
@@ -926,6 +1239,9 @@ _ALIASES = {
     "arteorf453av": "f453av",
     "003598": "f454",
     "03598": "f454",
+    # F450 OPEN/BACnet gateway Legrand catalogue SKU (MHCatalogue.db id_item=1556).
+    "003597": "f450",
+    "03597": "f450",
     "003594": "f455",
     "03594": "f455",
     "03565": "mh200n",
@@ -938,7 +1254,23 @@ _ALIASES = {
     "legrand067259": "3488",
     "067259": "3488",
     "67259": "3488",
+    "hometouch": "3488",
+    "smartdes": "3488",
+    # L4686SDK USB/serial interface aliases (4686SDK_012001.HEX; BTicino
+    # L4686SDK / N4686SDK / NT4686SDK / 3559, Legrand 03559 / 088230;
+    # own-firmware-oracle findings/L4686SDK/README.md:3).
+    "4686sdk": "l4686sdk",
+    "n4686sdk": "l4686sdk",
+    "nt4686sdk": "l4686sdk",
+    "l4686usb": "l4686sdk",
+    "3559": "l4686sdk",
+    "03559": "l4686sdk",
+    "003559": "l4686sdk",
+    "088230": "l4686sdk",
 }
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_LEGRAND_SPACED_SKU_RE = re.compile(r"^[0-9] [0-9]{3} [0-9]{2}$")
 
 
 def get_gateway_profile(
@@ -949,9 +1281,19 @@ def get_gateway_profile(
     if not model_name:
         return _GENERIC
 
+    stripped = model_name.strip()
+    if any(character in stripped for character in (":", ".")):
+        return GenericGatewayProfile(model_name=model_name)
+
     normalized = "".join(
-        character for character in model_name.lower() if character.isalnum()
+        character for character in stripped.lower() if character.isalnum()
     )
+    if normalized.isdigit() and not (
+        _ASCII_DIGITS_RE.fullmatch(stripped)
+        or _LEGRAND_SPACED_SKU_RE.fullmatch(stripped)
+    ):
+        return GenericGatewayProfile(model_name=model_name)
+
     normalized = _ALIASES.get(normalized, normalized)
     if normalized == "f453av":
         return F453AVProfile(firmware_version=firmware_version)

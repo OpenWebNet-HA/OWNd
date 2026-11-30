@@ -53,7 +53,13 @@ class OWNGateway:
         self.serial_number = discovery_info.get("serialNumber")
         self.udn = discovery_info.get("UDN")
         # Attributes retrieved from SOAP service control
-        self.port = discovery_info.get("port") or self.profile.default_port
+        # Serial-only profiles (e.g. L4686SDK) advertise default_port == 0; fall back to
+        # the standard OpenWebNet TCP port (20000) so TCP OWNGateway never dials port 0.
+        self.port = (
+            discovery_info.get("port")
+            or self.profile.default_port
+            or 20000
+        )
 
         self._log_id = f"[{self.model_name} gateway - {self.host}]"
 

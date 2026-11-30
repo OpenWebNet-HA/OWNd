@@ -169,9 +169,9 @@ class OWNDoorEntryCommand(OWNCommand):
     wider index range, so no range is enforced here. In own-firmware-oracle
     (suite ``ownd-audit-frames``, 13 emulated gateways, no entrance panel on
     the bus) ``*6*10*0##`` is ``NACK`` / ``SILENT`` on all 13, while
-    ``*6*10*4001##`` is ``ACK`` / ``OUT`` on F453, F453AV, H4684 and MH200
-    and ``NACK`` / ``SILENT`` on the other 9; that is not evidence about a
-    physical panel.
+    ``*6*10*4001##`` is ``ACK`` / ``OUT`` on F453, F453AV, H4684, MH200,
+    MH200N and MH202 and ``NACK`` / ``SILENT`` on the other 7; that is not
+    evidence about a physical panel.
     """
 
     @classmethod

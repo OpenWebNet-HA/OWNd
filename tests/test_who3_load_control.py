@@ -57,8 +57,11 @@ BT_ENERGIA_GATEWAYS = (
     "MH200N",
     "MH202",
 )
-WITHOUT_BT_ENERGIA_GATEWAYS = ("F450", "F460", "F461", "MyHomeServer1")
-WHO3_INPUTS = sorted(f for f in ORACLE if f.startswith(("*3*", "*#3*")))
+WITHOUT_BT_ENERGIA_GATEWAYS = ("3488", "F450", "F460", "F461", "MyHomeServer1")
+WHO3_MALFORMED_INPUTS = ("*#3*##",)
+WHO3_INPUTS = sorted(
+    f for f in ORACLE if f.startswith(("*3*", "*#3*")) and f not in WHO3_MALFORMED_INPUTS
+)
 
 
 def _bt_energia_rows(frame: str) -> list[dict[str, Any]]:
@@ -103,6 +106,9 @@ def test_gateways_without_bt_energia_refuse_all_who3_frames():
 
 def test_oracle_covers_who3():
     assert len(WHO3_INPUTS) == 15
+    for malformed in WHO3_MALFORMED_INPUTS:
+        assert malformed in ORACLE
+        assert OWNMessage.parse(malformed) is None
 
 
 @pytest.mark.parametrize("frame", WHO3_INPUTS)

@@ -81,7 +81,7 @@ def test_select_source_uses_environment_of_the_amplifier_address() -> None:
 
 
 def test_status_request_uses_dimension_5() -> None:
-    """WHO 16 status is `*#16*WHERE*5##`; an MH201 NACKs `*#16*WHERE##`."""
+    """WHO 16 status is `*#16*WHERE*5##`; a live MH200 ignores bare `*#16*0##`."""
     status = OWNSoundCommand.status("22")
 
     assert str(status) == "*#16*22*5##"
@@ -326,8 +326,8 @@ def test_who16_infeasible_input_validation() -> None:
 
 _ORACLE_PATH = Path(__file__).parent / "golden" / "firmware_oracle.json"
 _ORACLE = json.loads(_ORACLE_PATH.read_text(encoding="utf-8"))["verdicts"]
-_BT_DIFSON_ACK = ("F453", "F453AV", "F454", "H4684", "MH200", "MH200N")
-_BT_DIFSON_NACK = ("F450", "F459", "F460", "F461", "MH202", "MyHomeServer1")
+_BT_DIFSON_ACK = ("F453", "F453AV", "F454", "F459", "H4684", "MH200", "MH200N", "MH202")
+_BT_DIFSON_NACK = ("3488", "F450", "F460", "F461", "MyHomeServer1")
 
 
 def _oracle_rows(frame: str) -> dict[str, dict[str, object]]:

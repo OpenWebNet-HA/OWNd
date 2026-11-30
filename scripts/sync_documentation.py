@@ -36,9 +36,13 @@ from OWNd.profiles import (  # noqa: E402
     GenericGatewayProfile,
     WHO_AUTOMATION,
     WHO_CEN_PLUS,
+    WHO_DOOR_ENTRY,
+    WHO_ENERGY,
     WHO_HEATING,
     WHO_LIGHTING,
     WHO_LOAD_CONTROL,
+    WHO_LOCK,
+    WHO_SOUND_DIFFUSION,
     canonical_profiles,
     get_gateway_profile,
 )
@@ -80,7 +84,7 @@ COMPONENT_NOTES: dict[str, str] = {
     "OWNd/message/load.py": "WHO 3: Load control, priority forcing, and central-unit measurement events/commands",
     "OWNd/message/scenario.py": "WHO 0, WHO 9, WHO 17: Scenario activation, auxiliary commands, and MH200/MH202 scenes",
     "OWNd/message/sound.py": "WHO 16 & WHO 22: Sound system, advanced sound diffusion, F441 matrix routing and paging",
-    "OWNd/profiles.py": "Declarative hardware gateway models across 15 canonical hardware profiles",
+    "OWNd/profiles.py": "Declarative hardware gateway models across 19 canonical hardware profiles",
     "OWNd/transport/base.py": "Abstract transport layer and event listener notification contracts",
     "OWNd/transport/serial.py": "Async Serial/USB transport for Legrand 3578 interface with in-band demux",
     "OWNd/transport/tcp.py": "Dual-session TCP transport linking event and command channels",
@@ -258,12 +262,16 @@ def verify_gateway_profiles_oracle(oracle_path: Path = ORACLE_JSON) -> list[str]
         return None
 
     violations: list[str] = []
-    probe_checks: tuple[tuple[int, str, str], ...] = (
-        (WHO_LIGHTING, "*1*1*31##", "WHO 1 Lighting"),
-        (WHO_AUTOMATION, "*2*1*31##", "WHO 2 Automation"),
-        (WHO_LOAD_CONTROL, "*3*2*#1##", "WHO 3 Load Control"),
-        (WHO_HEATING, "*#4*1*0##", "WHO 4 Heating"),
-        (WHO_CEN_PLUS, "*25*21#1*21##", "WHO 25 CEN+"),
+    probe_checks: tuple[tuple[int, str, str, bool], ...] = (
+        (WHO_LIGHTING, "*1*1*31##", "WHO 1 Lighting", False),
+        (WHO_AUTOMATION, "*2*1*31##", "WHO 2 Automation", False),
+        (WHO_LOAD_CONTROL, "*3*2*#1##", "WHO 3 Load Control", False),
+        (WHO_HEATING, "*#4*1*0##", "WHO 4 Heating", False),
+        (WHO_DOOR_ENTRY, "*6*10*4001##", "WHO 6 Door Entry", False),
+        (WHO_LOCK, "*8*19*20##", "WHO 8 Intercom TX", True),
+        (WHO_ENERGY, "*#18*51*51##", "WHO 18 Energy", False),
+        (WHO_SOUND_DIFFUSION, "*#22*2#1*#6*7##", "WHO 22 Sound Diffusion", False),
+        (WHO_CEN_PLUS, "*25*21#1*21##", "WHO 25 CEN+", False),
     )
 
     for gw in gateways:
@@ -287,13 +295,18 @@ def verify_gateway_profiles_oracle(oracle_path: Path = ORACLE_JSON) -> list[str]
                 f"oracle *#16*0*5## verdict (expected {expected_audio})."
             )
 
-        for who_code, probe_frame, label in probe_checks:
+        for who_code, probe_frame, label, tx_only in probe_checks:
             verdict_pair = _verdict(product, probe_frame)
             expected_supported = verdict_pair is not None and verdict_pair[1] == "out"
-            actual_supported = profile.supports_who(who_code)
+            actual_supported = (
+                profile.supports_who_tx(who_code)
+                if tx_only
+                else profile.supports_who(who_code)
+            )
             if actual_supported != expected_supported:
+                helper_name = "supports_who_tx" if tx_only else "supports_who"
                 violations.append(
-                    f"{product} ({fw_dotted}) supports_who({who_code})={actual_supported} for {label} "
+                    f"{product} ({fw_dotted}) {helper_name}({who_code})={actual_supported} for {label} "
                     f"disagrees with oracle {probe_frame} verdict (expected {expected_supported})."
                 )
 
