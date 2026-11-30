@@ -4,6 +4,8 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-11-30
+
 ### Added
 - **WHO 4 (`OWNHeatingEvent`, `OWNHeatingCommand`)**: Decode circulation-pump demand calls (`4001`/`4002`, `MESSAGE_TYPE_PUMP_CALL` with `pump_call_active`, `calling_zone`, `pump`), local offset release (`WHAT 40`, `MESSAGE_TYPE_LOCAL_OFFSET_RELEASE` and `OWNHeatingCommand.release_local_offset`), undocumented `DIM 13` codes `7`/`8` as `LOCAL_CONTROL_UNKNOWN`, and `DIM 15` 4-bit probe status mask (`probe_status_raw`, `probe_status_mask`).
 - **Profiles (`F450Profile`, `F459Profile`, `F460Profile`, `H4684Profile`, `L4686SDKProfile`) & Gateway Identity**: Added dedicated backtrace-verified profiles across all 19 canonical gateways (bringing `F450`, `F459`, `F460`, firmware-aware `H4684` WHO 22 >= 6.0.0, and serial `L4686SDK` alongside `3488`), new declarative capability fields & helpers (`hmac_algorithm`, `forces_hmac`, `emits_cover_pre_move_stop`, `rx_only_who`, `remote_blocked_who`, `supports_who18_response_injection`, `default_baudrate`, `supports_who_tx()`, `supports_who_rx()`), and expanded WHO 13 / WHO 1013 model tables aligned with firmware disassembly.
@@ -12,6 +14,7 @@ All notable changes to `OWNd` are documented in this file.
 
 ### Changed
 - **Profiles (Gen B `F453`, `F453AV`, `MH200N`)**: Set `supports_general_heating_status=False` (`QUIRK-15`: `*#4*0##` polls non-existent zone 0 and stalls on physical plants).
+- **Governance & CI**: Added `.github/CODEOWNERS` (`@OpenWebNet-HA/owners`) and `CONTRIBUTING.md` documenting compulsory non-author owner review and four-eyes PyPI publishing, hardened `.github/workflows/release.yml` with `origin/master` ancestry validation on `refs/tags/v*`, SHA-pinned all GitHub Actions workflows, and added `.github/workflows/workflow-lint.yml` (`zizmor` + `actionlint`) and `.github/dependabot.yml` for GitHub Actions updates.
 
 ### Fixed
 - **WHO 4 (`OWNHeatingCommand.get_temperature`)**: Strip accidental 2-digit leading zeros (`"01"`..`"09"`, optionally behind `#4#II` or surrounding whitespace) on `DIM 0` temperature reads so `bt_termo` does not trigger its 8-probe slave scan (`QUIRK-05`), while keeping 3-digit `"001"`..`"099"` all-probes queries unchanged.
