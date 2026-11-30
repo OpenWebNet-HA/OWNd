@@ -4,6 +4,13 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Profiles (`Bticino3488Profile`)**: Dedicated hardware profile for the BTicino `3488` HOMETOUCH / Legrand `067259` gateway (HMAC-SHA256, native transitions, extended frames, up to 2 command sessions, Gen D `bt_termo` WHO 4 capabilities, WHO 1013 object model `128`).
+- **WHO 4 (`OWNHeatingEvent`, `who4_bt_termo_crash_reason`)**: Decode `bt_termo` comfort/eco/timed-manual/extended WHAT modes (`104/204/304`, `107/108/207/208`, `402/407/408/410`, `502/507/508/510`, `1100/2100/1200/2200` and symmetric `1..16` program ranges), `timed_manual_hours` from `112/212/312#TTTT#HH`, `DIM 7` manual/extended states (`0`, `31`, `32`), single-side empty `DIM 19` valve status frames (`QUIRK-03`), Gen A sub-10 °C 2/3-digit temperatures (`QUIRK-11`), non-colliding `unique_id` for external probes `100..900`, and pre-send crash guards (`CRASH-01`, `CRASH-03`, `CRASH-04`) across all send paths.
+
+### Changed
+- **Profiles (Gen B `F453`, `F453AV`, `MH200N`)**: Set `supports_general_heating_status=False` (`QUIRK-15`: `*#4*0##` polls non-existent zone 0 and stalls on physical plants).
+
 ### Fixed
 - **Sessions (`OWNSession.connect`)**: Tear down the attempt's unnegotiated socket (without disturbing a newer overlapping `connect()`'s streams) when `await _negotiate()` exits via `asyncio.CancelledError` or any non-`OSError` `BaseException`, so cancelling `connect()` or `send()` mid-handshake never leaves an unauthenticated half-open socket attached with `_negotiating == False`.
 - **Sessions (`OWNSession`, `OWNCommandSession`)**: Close the mid-negotiation `send()` window by reference-counting active handshakes (`_negotiating_count` across both `connect()` and `test_connection()`) and checking `_negotiating` on entry and after `connect()` in `_locked_send()`, so concurrent `send()` calls fail fast with `connection_unavailable` instead of writing onto or closing an in-flight handshake socket. Snapshot `(host, port)` before `asyncio.open_connection()` and `password` once at `_negotiate_exchange()` entry into a per-`connect()` task-local slot inside `_ACTIVE_CONNECT`, and use that snapshotted `password` throughout `_negotiate_exchange()` so mutating gateway credentials mid-handshake neither breaks mutual-HMAC verification nor attributes a refusal to an untried target or across overlapping `connect()` calls. Guard both `_set_connected(False)` and `_last_error` in `_locked_send()` failure teardown across `await _close_streams()` so a stale failure cannot clobber a newer `connect()`'s state, and enforce `PytestUnraisableExceptionWarning` as an error globally in `pyproject.toml`.

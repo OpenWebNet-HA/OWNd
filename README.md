@@ -103,6 +103,7 @@ Gateways have varying processing limitations, socket budgets, and pacing require
 | Gateway Model | Concurrency | Queue Delay | Event keepalive | Features |
 |:---|:---:|:---:|:---:|:---|
 | **MyHomeServer1** | 4 sessions (2 default) | 20 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured |
+| **3488** | 2 sessions | 50 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured |
 | **F452** | 1 session | 150 ms | OS TCP only | Safe pacing, Auth unmeasured, Sound unmeasured |
 | **F452V** | 1 session | 150 ms | OS TCP only | Safe pacing, Auth unmeasured, Sound unmeasured |
 | **F453** | 1 session | 150 ms | OS TCP only | Safe pacing, Legacy password auth, Sound system (WHO 16) |
@@ -356,7 +357,7 @@ OWNd maintains an automated test suite with strict **100.0% line coverage** veri
 | [`OWNd/message/load.py`](OWNd/message/load.py) | **100%** | WHO 3: Load control, priority forcing, and central-unit measurement events/commands |
 | [`OWNd/message/scenario.py`](OWNd/message/scenario.py) | **100%** | WHO 0, WHO 9, WHO 17: Scenario activation, auxiliary commands, and MH200/MH202 scenes |
 | [`OWNd/message/sound.py`](OWNd/message/sound.py) | **100%** | WHO 16 & WHO 22: Sound system, advanced sound diffusion, F441 matrix routing and paging |
-| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 14 canonical hardware profiles |
+| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 15 canonical hardware profiles |
 | [`OWNd/transport/__init__.py`](OWNd/transport/__init__.py) | **100%** | Transport subpackage exports |
 | [`OWNd/transport/base.py`](OWNd/transport/base.py) | **100%** | Abstract transport layer and event listener notification contracts |
 | [`OWNd/transport/serial.py`](OWNd/transport/serial.py) | **100%** | Async Serial/USB transport for Legrand 3578 interface with in-band demux |
