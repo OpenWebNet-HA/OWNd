@@ -4,6 +4,19 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.0b3] - 2026-11-30
+
+### Added
+- **Raw Pre-Framing Serial Wire Debug Logging (`AsyncSerialTransport`)**:
+  - Replaced `StreamReader.readuntil(b"##")` in `AsyncSerialTransport._read_loop()` with bounded `read(4096)` chunk reads into an explicit `bytearray` buffer (`MAX_RX_BUFFER = 65536`), logging raw wire RX chunks (`Serial RX raw (%d B): %r`) *before* `##` delimiter framing, extracted frames (`Serial RX frame: %s`), raw TX bytes (`Serial TX raw (%d B): %r`) before `StreamWriter.write()`, and any partial/unterminated RX buffer remainder (`Serial RX partial/unterminated buffer (%d B): %r`) on command timeout or EOF/disconnect when `DEBUG` logging is enabled (defaulting `AsyncSerialTransport` logger to `OWNd.transport.serial` when `logger=None`).
+  - Added stateful cross-chunk redaction of gateway IPv4 (`*#13**10*...##`) and MAC/IEEE EUI-64 (`*#13**12*...##`) octets across arbitrary serial read boundaries while preserving ZigBee `#9` `WHERE` addresses, back-to-back frames, and raw noise bytes verbatim.
+
+### Fixed
+- **Corrupted Serial Predecessor Resync & Branch Coverage (`AsyncSerialTransport`)**:
+  - When a `##`-delimited serial slice starts with `*` yet fails `OWNMessage.parse()` because an aborted or corrupted predecessor frame lost its `##` delimiter before a valid frame (e.g. `*1*1*789309801#9#*13*33*789309800#9##`), `AsyncSerialTransport` now salvages the valid trailing frame, emits the discarded prefix to `raw_frame_callback`, and logs it at `DEBUG` without fabricating false matches from single-frame bit errors.
+  - Closed all partial branches in `OWNd/transport/serial.py` for 100.0% statement and 100.0% branch coverage.
+
+
 ## [2.1.0b2] - 2026-11-23
 
 ### Added

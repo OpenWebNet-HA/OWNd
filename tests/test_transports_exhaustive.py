@@ -249,7 +249,7 @@ class TestSerialTransportExhaustive:
     async def test_serial_read_loop_cancellation_and_finally_cleanup(self) -> None:
         transport = AsyncSerialTransport(port="COM1")
         mock_reader = MagicMock()
-        mock_reader.readuntil = AsyncMock(side_effect=asyncio.CancelledError)
+        mock_reader.read = AsyncMock(side_effect=asyncio.CancelledError)
         transport._reader = mock_reader
 
         mock_writer = MagicMock()
@@ -283,11 +283,12 @@ class TestSerialTransportExhaustive:
         transport = AsyncSerialTransport(port="COM1")
         mock_reader = MagicMock()
 
-        async def read_side_effect(sep: bytes) -> bytes:
+        async def read_side_effect(n: int = -1) -> bytes:
+            del n
             transport._stopping = True
             raise OSError("Device removed")
 
-        mock_reader.readuntil = AsyncMock(side_effect=read_side_effect)
+        mock_reader.read = AsyncMock(side_effect=read_side_effect)
         transport._reader = mock_reader
         transport._stopping = False
 

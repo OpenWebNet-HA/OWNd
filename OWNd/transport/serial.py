@@ -30,6 +30,8 @@ from ..profiles import Legrand3578Profile
 from .base import OWNTransport
 
 SEPARATOR = b"##"
+READ_CHUNK_SIZE = 4096
+MAX_RX_BUFFER = 65536
 DEFAULT_BAUDRATE = 19200
 BUSY_RETRY_DELAY = 0.5
 BUSY_RETRY_MAX_ATTEMPTS = 3
@@ -37,6 +39,21 @@ DIM66_QUIET_WINDOW = 0.09
 LATE_DIM66_ACK_GUARD = 0.05
 RECONNECT_BACKOFF_STEPS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 10.0)
 RawFrameCallback = Callable[[Literal["rx", "tx"], str], Any]
+
+_LEADING_OCTETS_RE = re.compile(rb"^[0-9*]+")
+_SENSITIVE_WIRE_BYTES_RE = re.compile(rb"(\*#13\*\*(?:10|12)\*)[0-9*]+")
+_TRAILING_OPEN_SENSITIVE_BYTES_RE = re.compile(rb"(\*#13\*\*(?:10|12)\*)[0-9*]*\Z")
+_SENSITIVE_WIRE_TEXT_RE = re.compile(r"(\*#13\*\*(?:10|12)\*)[0-9*]+")
+
+
+def _redact_wire_bytes(data: bytes) -> bytes:
+    """Redact gateway IPv4 (DIM 10) and MAC/EUI-64 (DIM 12) octets in wire bytes."""
+    return _SENSITIVE_WIRE_BYTES_RE.sub(rb"\1REDACTED", data)
+
+
+def _redact_wire_text(text: str) -> str:
+    """Redact gateway IPv4 (DIM 10) and MAC/EUI-64 (DIM 12) octets in wire text."""
+    return _SENSITIVE_WIRE_TEXT_RE.sub(r"\1REDACTED", text)
 
 
 class AsyncSerialTransport(OWNTransport):
@@ -64,7 +81,10 @@ class AsyncSerialTransport(OWNTransport):
         on_state_change: Callable[[bool], Any] | None = None,
         raw_frame_callback: RawFrameCallback | None = None,
     ) -> None:
-        super().__init__(log_id or f"[Legrand 3578 - {port}]", logger)
+        super().__init__(
+            log_id or f"[Legrand 3578 - {port}]",
+            logger or logging.getLogger(__name__),
+        )
         self.port = port
         self.baudrate = baudrate
         self._gateway: Any = gateway if gateway is not None else Legrand3578Profile()
@@ -93,6 +113,9 @@ class AsyncSerialTransport(OWNTransport):
         self._scan_pending_supervisor = False
         self._dim66_quiet_handle: asyncio.TimerHandle | None = None
         self._orphan_dim66_ack_until: float = 0.0
+        self._rx_buf = bytearray()
+        self._redact_tail: bytes = b""
+        self._redact_in_dim_payload = False
 
         self._firmware_version: str | None = None
         self._firmware_tuple: tuple[int, int, int] | None = None
@@ -313,19 +336,118 @@ class AsyncSerialTransport(OWNTransport):
         except Exception:  # noqa: BLE001
             self._logger.debug("%s Failed to restore ZigBee supervisor.", self.log_id)
 
+    def _redact_rx_chunk(self, chunk: bytes) -> bytes:
+        """Redact DIM 10 / DIM 12 octets across arbitrary raw serial chunk splits."""
+        prefix = b""
+        rest = chunk
+        if self._redact_in_dim_payload:
+            lead = _LEADING_OCTETS_RE.match(rest)
+            if lead is not None:
+                prefix = b"REDACTED"
+                rest = rest[lead.end() :]
+                if not rest:
+                    return prefix
+            self._redact_in_dim_payload = False
+
+        combined = self._redact_tail + rest
+        tail_len = len(self._redact_tail)
+        open_match = _TRAILING_OPEN_SENSITIVE_BYTES_RE.search(combined)
+        if open_match is not None:
+            head = _SENSITIVE_WIRE_BYTES_RE.sub(
+                rb"\1REDACTED", combined[: open_match.start()]
+            )
+            replacement = open_match.group(1) + (
+                b"REDACTED" if open_match.end() > open_match.end(1) else b""
+            )
+            redacted = head + replacement
+            self._redact_in_dim_payload = True
+            self._redact_tail = b""
+            return prefix + redacted[tail_len:]
+
+        redacted = _SENSITIVE_WIRE_BYTES_RE.sub(rb"\1REDACTED", combined)
+        self._redact_tail = redacted[-8:]
+        return prefix + redacted[tail_len:]
+
+    def _log_unterminated_rx_buffer(self) -> None:
+        if self._rx_buf and self._logger.isEnabledFor(logging.DEBUG):
+            self._logger.debug(
+                "%s Serial RX partial/unterminated buffer (%d B): %r",
+                self.log_id,
+                len(self._rx_buf),
+                _redact_wire_bytes(bytes(self._rx_buf)),
+            )
+
+    def _resync_corrupted_frame(self, frame: str) -> str:
+        """Salvage a valid trailing frame when a corrupted predecessor lost its ``##``."""
+        if self._parse_frame(frame) is not None:
+            return frame
+        pos = 1
+        while (idx := frame.find("*", pos)) != -1:
+            pos = idx + 1
+            cand_text = frame[idx:]
+            cand = self._parse_frame(cand_text)
+            if cand is not None and (
+                frame[idx - 1] == "#"
+                or frame.startswith("*#", idx)
+                or cand.is_zigbee
+                or (cand.who == 13 and cand.where == "" and cand.dimension is None)
+            ):
+                corrupted_prefix = frame[:idx]
+                if self._logger.isEnabledFor(logging.DEBUG):
+                    self._logger.debug(
+                        "%s Discarding corrupted serial RX prefix `%s` before `%s`.",
+                        self.log_id,
+                        _redact_wire_text(corrupted_prefix),
+                        _redact_wire_text(cand_text),
+                    )
+                self._emit_raw_frame("rx", corrupted_prefix)
+                return cand_text
+        return frame
+
     async def _read_loop(self) -> None:
         assert self._reader is not None
+        self._rx_buf.clear()
+        self._redact_tail = b""
+        self._redact_in_dim_payload = False
         try:
             while not self._stopping:
-                data = await self._reader.readuntil(SEPARATOR)
-                frame = data.decode(errors="replace").strip()
-                if not frame or frame == "##":
-                    continue
-                if not frame.startswith("*") and "*" in frame:
-                    idx = frame.index("*")
-                    self._emit_raw_frame("rx", frame[:idx].strip())
-                    frame = frame[idx:]
-                self._process_frame(frame)
+                chunk = await self._reader.read(READ_CHUNK_SIZE)
+                if not chunk:
+                    raise asyncio.IncompleteReadError(bytes(self._rx_buf), None)
+                if self._logger.isEnabledFor(logging.DEBUG):
+                    self._logger.debug(
+                        "%s Serial RX raw (%d B): %r",
+                        self.log_id,
+                        len(chunk),
+                        self._redact_rx_chunk(chunk),
+                    )
+                self._rx_buf.extend(chunk)
+                while (sep_idx := self._rx_buf.find(SEPARATOR)) != -1:
+                    end_idx = sep_idx + len(SEPARATOR)
+                    raw_slice = bytes(self._rx_buf[:end_idx])
+                    del self._rx_buf[:end_idx]
+                    frame = raw_slice.decode(errors="replace").strip()
+                    if frame == "##":
+                        continue
+                    if not frame.startswith("*") and "*" in frame:
+                        star_idx = frame.index("*")
+                        noise_prefix = frame[:star_idx].strip()
+                        if self._logger.isEnabledFor(logging.DEBUG):
+                            self._logger.debug(
+                                "%s Discarding serial RX noise prefix `%s`.",
+                                self.log_id,
+                                _redact_wire_text(noise_prefix),
+                            )
+                        self._emit_raw_frame("rx", noise_prefix)
+                        frame = frame[star_idx:]
+                    if frame.startswith("*"):
+                        frame = self._resync_corrupted_frame(frame)
+                    self._process_frame(frame)
+                if len(self._rx_buf) > MAX_RX_BUFFER:
+                    raise asyncio.LimitOverrunError(
+                        "Separator is not found, and chunk exceed the limit",
+                        len(self._rx_buf),
+                    )
         except asyncio.CancelledError:
             raise
         except (
@@ -339,6 +461,10 @@ class AsyncSerialTransport(OWNTransport):
                     "%s Serial connection lost: %s", self.log_id, error
                 )
         finally:
+            self._log_unterminated_rx_buffer()
+            self._rx_buf.clear()
+            self._redact_tail = b""
+            self._redact_in_dim_payload = False
             self._cancel_dim66_quiet_window()
             self._set_connected(False)
             writer = self._writer
@@ -473,6 +599,12 @@ class AsyncSerialTransport(OWNTransport):
         return True
 
     def _process_frame(self, raw_frame: str) -> None:
+        if self._logger.isEnabledFor(logging.DEBUG):
+            self._logger.debug(
+                "%s Serial RX frame: %s",
+                self.log_id,
+                _redact_wire_text(raw_frame),
+            )
         self._emit_raw_frame("rx", raw_frame)
         parsed = self._parse_frame(raw_frame)
         pending = self._pending_future
@@ -677,10 +809,18 @@ class AsyncSerialTransport(OWNTransport):
 
                 try:
                     wire_text = self._apply_tx_quirks(text, msg_obj)
+                    wire_bytes = wire_text.encode()
                     self._emit_raw_frame("tx", wire_text)
                     if msg_obj.who == 13 and msg_obj.what == 66:
                         self._scan_pending_supervisor = False
-                    self._writer.write(wire_text.encode())
+                    if self._logger.isEnabledFor(logging.DEBUG):
+                        self._logger.debug(
+                            "%s Serial TX raw (%d B): %r",
+                            self.log_id,
+                            len(wire_bytes),
+                            _redact_wire_bytes(wire_bytes),
+                        )
+                    self._writer.write(wire_bytes)
                     await self._writer.drain()
                     result = await asyncio.wait_for(
                         self._pending_future, timeout=effective_timeout
@@ -752,6 +892,7 @@ class AsyncSerialTransport(OWNTransport):
                         return None
 
                 except TimeoutError as error:
+                    self._log_unterminated_rx_buffer()
                     self._logger.warning(
                         "%s Timed out waiting for serial response to `%s`.",
                         self.log_id,

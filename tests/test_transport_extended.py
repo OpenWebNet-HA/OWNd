@@ -277,7 +277,7 @@ async def test_serial_transport_connect_with_mock_serialx():
     mock_writer = MagicMock()
     mock_writer.drain = AsyncMock()
     mock_writer.wait_closed = AsyncMock()
-    mock_reader.readuntil.side_effect = asyncio.CancelledError()
+    mock_reader.read.side_effect = asyncio.CancelledError()
 
     with patch(
         "OWNd.transport.serial.open_serial_connection",
@@ -412,7 +412,7 @@ async def test_serial_transport_read_loop_exceptions():
     """Test _read_loop handles blank frames, delimiter-only, exceptions, and clean cancellation."""
     transport = AsyncSerialTransport(port="COM1")
     mock_reader = AsyncMock()
-    mock_reader.readuntil.side_effect = [
+    mock_reader.read.side_effect = [
         b"  ##",
         b"##",
         b"*1*1*12##",
@@ -468,8 +468,8 @@ class _FakeAsyncSerialPair:
     def push_rx(self, data: bytes) -> None:
         self._queue.put_nowait(data)
 
-    async def readuntil(self, sep: bytes = b"##") -> bytes:
-        del sep
+    async def read(self, n: int = -1) -> bytes:
+        del n
         item = await self._queue.get()
         if isinstance(item, BaseException):
             raise item
@@ -1403,3 +1403,227 @@ async def test_serial_transport_real_serialx_socket_uri():
         await transport.disconnect()
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_serial_wire_debug_logging_back_to_back_and_chunk_redaction(caplog):
+    """Verify raw pre-framing RX/TX debug logs, back-to-back framing, and chunk-safe IPv4/EUI-64 redaction."""
+    import logging
+
+    tapped: list[tuple[str, str]] = []
+    received: list[OWNMessage | str] = []
+    transport = AsyncSerialTransport(
+        "/dev/ttyUSB0",
+        gateway=Legrand3578Profile(),
+        raw_frame_callback=lambda d, r: tapped.append((d, r)),
+        reconnect=False,
+    )
+    assert transport._logger.name == "OWNd.transport.serial"
+    transport.register_listener(received.append)
+    transport._connected = True
+
+    pair = _FakeAsyncSerialPair(lambda tx: ["*#*1##"] if tx == "*13*66*##" else [])
+    transport._reader = pair  # type: ignore[assignment]
+    transport._writer = pair  # type: ignore[assignment]
+    reader_task = asyncio.create_task(transport._read_loop())
+    try:
+        with caplog.at_level(logging.DEBUG, logger="OWNd.transport.serial"):
+            # 1. Raw TX debug logging + ACK RX logging
+            assert await transport.send("*13*66*##") is True
+            assert "Serial TX raw (9 B): b'*13*66*##'" in caplog.text
+            assert "Serial RX frame: *#*1##" in caplog.text
+
+            # 2. Back-to-back frames in a single OS/USB chunk
+            pair.push_rx(b"*1*1*789309801#9##*13*33*789309800#9##")
+            await asyncio.sleep(0.02)
+            assert (
+                "Serial RX raw (38 B): b'*1*1*789309801#9##*13*33*789309800#9##'"
+                in caplog.text
+            )
+            assert "Serial RX frame: *1*1*789309801#9##" in caplog.text
+            assert "Serial RX frame: *13*33*789309800#9##" in caplog.text
+            assert len(received) == 2
+            assert getattr(received[1], "is_zigbee_join", False) is True
+
+            # 3. Frame split across chunks + noise prefix + non-UTF-8 noise + starless frame
+            pair.push_rx(b"*13*33*789")
+            pair.push_rx(b"309900#9##")
+            pair.push_rx(b"BOOT_PREFIX\r\n*1*0*789309801#9##")
+            pair.push_rx(b"\xff\xfe\x00*13*33*789309802#9##")
+            pair.push_rx(b"NO_STAR_TOKEN##")
+            await asyncio.sleep(0.02)
+            assert "Discarding serial RX noise prefix `BOOT_PREFIX`." in caplog.text
+            assert "Serial RX raw (23 B): b'\\xff\\xfe\\x00*13*33*789309802#9##'" in caplog.text
+            assert getattr(received[-2], "is_zigbee_join", False) is True
+            assert received[-1] == "NO_STAR_TOKEN##"
+
+            # 4. Complete + arbitrary split-boundary redaction of DIM 10 & DIM 12
+            caplog.clear()
+            pair.push_rx(
+                b"*#13**10*192*0*2*55##*#13**12*0*3*80*11*22*33*44*55##"
+            )
+            await asyncio.sleep(0.02)
+            assert "*#13**10*REDACTED##" in caplog.text
+            assert "*#13**12*REDACTED##" in caplog.text
+            assert "192*0*2*55" not in caplog.text
+            assert "11*22*33*44*55" not in caplog.text
+
+        # Test _redact_rx_chunk across every 2-part split AND 1-byte streaming
+        secret = b"*#13**12*0*3*80*99*88*77*66*55##*#*1##"
+        for split_idx in range(1, len(secret)):
+            t_check = AsyncSerialTransport("/dev/ttyUSB0", handshake=False)
+            out1 = t_check._redact_rx_chunk(secret[:split_idx])
+            out2 = t_check._redact_rx_chunk(secret[split_idx:])
+            for leaked in (b"99*88", b"77*66", b"66*55"):
+                assert leaked not in out1, (split_idx, out1)
+                assert leaked not in out2, (split_idx, out2)
+
+        t_stream = AsyncSerialTransport("/dev/ttyUSB0", handshake=False)
+        byte_logs = [
+            t_stream._redact_rx_chunk(secret[i : i + 1]) for i in range(len(secret))
+        ]
+        # Multi-chunk payload continuation: digits chunk -> digits chunk -> ## chunk
+        t_multi = AsyncSerialTransport("/dev/ttyUSB0", handshake=False)
+        assert t_multi._redact_rx_chunk(b"*#13**12*99") == b"*#13**12*REDACTED"
+        assert t_multi._redact_rx_chunk(b"*88*77") == b"REDACTED"
+        assert t_multi._redact_rx_chunk(b"##") == b"##"
+        for part in byte_logs:
+            assert b"9" not in part and b"8" not in part
+    finally:
+        transport._stopping = True
+        reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader_task
+
+
+@pytest.mark.asyncio
+async def test_serial_unterminated_buffer_timeout_eof_and_limit_overrun(caplog):
+    """Verify partial/unterminated RX buffer logging on send TimeoutError, EOF, and LimitOverrunError."""
+    import logging
+
+    logger = logging.getLogger("OWNd.test.serial_partial")
+
+    # 1. TimeoutError with partial sensitive DIM 12 bytes in _rx_buf -> logged redacted, then EOF
+    pair_timeout = _FakeAsyncSerialPair(lambda _tx: [])
+    t_to = AsyncSerialTransport(
+        "/dev/ttyUSB0", logger=logger, handshake=False, reconnect=False
+    )
+    t_to._reader = pair_timeout  # type: ignore[assignment]
+    t_to._writer = pair_timeout  # type: ignore[assignment]
+    t_to._connected = True
+    reader_task = asyncio.create_task(t_to._read_loop())
+    with caplog.at_level(logging.DEBUG, logger="OWNd.test.serial_partial"):
+        pair_timeout.push_rx(b"*#13**12*0*3*80*99")
+        await asyncio.sleep(0.01)
+        assert await t_to.send("*13*60*##", timeout=0.02) is None
+        assert (
+            "Serial RX partial/unterminated buffer (18 B): b'*#13**12*REDACTED'"
+            in caplog.text
+        )
+        assert "80*99" not in caplog.text
+
+        # EOF (b"") flushes remaining partial buffer in finally and logs connection lost
+        caplog.clear()
+        pair_timeout.push_rx(b"")
+        await reader_task
+        assert "Serial connection lost" in caplog.text
+        assert "Serial RX partial/unterminated buffer (18 B)" in caplog.text
+
+    # 2. LimitOverrunError when > MAX_RX_BUFFER arrives without ##
+    pair_over = _FakeAsyncSerialPair(lambda _tx: [])
+    t_over = AsyncSerialTransport(
+        "/dev/ttyUSB0", logger=logger, handshake=False, reconnect=False
+    )
+    t_over._reader = pair_over  # type: ignore[assignment]
+    t_over._writer = pair_over  # type: ignore[assignment]
+    t_over._connected = True
+    with (
+        patch("OWNd.transport.serial.MAX_RX_BUFFER", 16),
+        caplog.at_level(logging.DEBUG, logger="OWNd.test.serial_partial"),
+    ):
+        over_task = asyncio.create_task(t_over._read_loop())
+        pair_over.push_rx(b"*1*1*78930980123456789")
+        await over_task
+        assert "Separator is not found" in caplog.text
+        assert "Serial RX partial/unterminated buffer" in caplog.text
+        assert len(t_over._rx_buf) == 0
+
+
+@pytest.mark.asyncio
+async def test_serial_corrupted_prefix_resync_and_who13_preservation(caplog):
+    """Verify corrupted predecessor resync, false-positive guard, and WHO=13 join/leave preservation."""
+    import logging
+
+    logger = logging.getLogger("OWNd.test.serial_resync")
+    tapped: list[tuple[str, str]] = []
+    received: list[OWNMessage | str] = []
+
+    transport = AsyncSerialTransport(
+        "/dev/ttyUSB0",
+        logger=logger,
+        gateway=Legrand3578Profile(),
+        raw_frame_callback=lambda d, r: tapped.append((d, r)),
+        reconnect=False,
+    )
+    transport.register_listener(received.append)
+    transport._connected = True
+    pair = _FakeAsyncSerialPair(lambda _tx: [])
+    transport._reader = pair  # type: ignore[assignment]
+    transport._writer = pair  # type: ignore[assignment]
+    reader_task = asyncio.create_task(transport._read_loop())
+    try:
+        # 1. Missing '#' before join (*1*1*789309801#9#*13*33*789309800#9##) with DEBUG enabled
+        with caplog.at_level(logging.DEBUG, logger="OWNd.test.serial_resync"):
+            pair.push_rx(b"*1*1*789309801#9#*13*33*789309800#9##")
+            await asyncio.sleep(0.02)
+            assert (
+                "Discarding corrupted serial RX prefix `*1*1*789309801#9#` before `*13*33*789309800#9##`."
+                in caplog.text
+            )
+            assert ("rx", "*1*1*789309801#9#") in tapped
+            assert ("rx", "*13*33*789309800#9##") in tapped
+            assert getattr(received[-1], "is_zigbee_join", False) is True
+
+        # 2. Missing '##' variants with DEBUG disabled (WARNING level) + bit-error non-resync guard
+        logger.setLevel(logging.WARNING)
+        pair.push_rx(b"*1*1*789309801#9*13*33*789309800#9##")
+        pair.push_rx(b"*1*1*789309801#9*13*66*##")
+        pair.push_rx(b"*1*1*789309801#9*#*1##")
+        # Corrupted single dimension reply (*#\x933**16*1*2*3##) must NOT conjure a fake *1*2*3## event!
+        pair.push_rx(b"*#\x933**16*1*2*3##")
+        await asyncio.sleep(0.02)
+        assert isinstance(received[-1], str) and received[-1].endswith("*16*1*2*3##")
+
+        # 3. Unsolicited WHO=13 join/leave arriving during DIM 66 quiet window & orphan ACK guard
+        received.clear()
+
+        def respond_dim66_then_orphan(tx: str) -> list[str]:
+            if tx == "*#13**66*0##":
+                return ["*#13*789309800#9*66*0*256##", "*#*1##"]
+            return []
+
+        pair._responder = respond_dim66_then_orphan
+        send_task = asyncio.create_task(
+            transport.send("*#13**66*0##", is_status_request=True)
+        )
+        await asyncio.sleep(0.01)
+        # During the 90 ms DIM 66 quiet window, a ZigBee join & leave arrive
+        pair.push_rx(b"*13*33*789309800#9##*13*34*789309801#9##")
+        res = await send_task
+        assert isinstance(res, list) and len(res) == 1
+        assert len(received) == 2
+        assert getattr(received[0], "is_zigbee_join", False) is True
+        assert getattr(received[1], "is_zigbee_leave", False) is True
+
+        # During orphan ACK guard window, WHO=13 join is still delivered while trailing ACK is absorbed
+        received.clear()
+        transport._orphan_dim66_ack_until = asyncio.get_running_loop().time() + 0.05
+        pair.push_rx(b"*#*1##*13*33*789309805#9##")
+        await asyncio.sleep(0.02)
+        assert len(received) == 1
+        assert getattr(received[0], "is_zigbee_join", False) is True
+    finally:
+        transport._stopping = True
+        reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader_task
