@@ -56,21 +56,39 @@ class AsyncTcpTransport(OWNTransport):
         self._command_session = command_session
 
         event_result = await event_session.connect()
-        if not isinstance(event_result, Mapping) or not event_result.get(
-            "Success", False
+        if (
+            self._stopping
+            or self._event_session is not event_session
+            or not isinstance(event_result, Mapping)
+            or not event_result.get("Success", False)
         ):
-            await self.disconnect()
+            await self._cleanup_connect_attempt(event_session, command_session)
             return False
 
         command_result = await command_session.connect()
-        if not isinstance(command_result, Mapping) or not command_result.get(
-            "Success", False
+        if (
+            self._stopping
+            or self._command_session is not command_session
+            or not isinstance(command_result, Mapping)
+            or not command_result.get("Success", False)
         ):
-            await self.disconnect()
+            await self._cleanup_connect_attempt(event_session, command_session)
             return False
 
         self._listener_task = asyncio.create_task(self._listen_loop())
         return True
+
+    async def _cleanup_connect_attempt(
+        self,
+        event_session: OWNEventSession,
+        command_session: OWNCommandSession,
+    ) -> None:
+        """Tear down a failed or superseded ``connect()`` without disturbing a newer one."""
+        if self._event_session is event_session:
+            await self.disconnect()
+            return
+        await event_session.close()
+        await command_session.close()
 
     async def _listen_loop(self) -> None:
         try:

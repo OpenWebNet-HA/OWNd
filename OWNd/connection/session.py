@@ -12,7 +12,7 @@ import socket
 import string
 import time
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from .auth import (
@@ -99,12 +99,23 @@ DROP_WARNING_INTERVAL = 3600  # 1 hour
 _CONNECT_MAX_ATTEMPTS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "_CONNECT_MAX_ATTEMPTS", default=None
 )
+
+
+class _NegotiateContext(NamedTuple):
+    """Task-local stream ownership and logging context for one negotiation attempt."""
+
+    session: OWNSession
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    close_is_routine: bool = False
+
+
 # Task-local stream pair bound to an in-flight negotiation attempt so
 # overlapping connect() / test_connection() calls never read or write each
 # other's sockets through the shared self._stream_reader / self._stream_writer.
-_NEGOTIATE_STREAMS: contextvars.ContextVar[
-    tuple[OWNSession, asyncio.StreamReader, asyncio.StreamWriter] | None
-] = contextvars.ContextVar("_NEGOTIATE_STREAMS", default=None)
+_NEGOTIATE_STREAMS: contextvars.ContextVar[_NegotiateContext | None] = (
+    contextvars.ContextVar("_NEGOTIATE_STREAMS", default=None)
+)
 
 
 def _negotiation_error_to_exception(reason: str | None) -> OWNError:
@@ -173,10 +184,19 @@ class OWNSession:
         # Count of in-flight _negotiate() calls (connect() / test_connection())
         # that have assigned streams and have not yet finished handshaking.
         self._negotiating_count: int = 0
-        # Monotonic counter identifying the latest connect() call on this
-        # session so a superseded overlapping connect() never overwrites the
+        # Monotonic counter identifying the latest connect() or close() on this
+        # session so a superseded or closed connect() never overwrites the
         # active streams, _last_error, or _connected flag.
         self._connect_attempt_seq: int = 0
+        # Writers currently opened by in-flight connect() attempts and not yet
+        # promoted to negotiated live sockets (keyed by id() so even custom
+        # unhashable test doubles work).
+        self._in_flight_writers: dict[int, asyncio.StreamWriter] = {}
+        # Set whenever the published stream is NOT an in-flight unnegotiated
+        # socket; event-session readers wait on this instead of calling
+        # readuntil() concurrently with an active handshake.
+        self._negotiation_done_event = asyncio.Event()
+        self._negotiation_done_event.set()
         self._connected = False
         # Enable OS-level TCP keepalive on the socket (event session only).
         self._tcp_keepalive = False
@@ -221,6 +241,21 @@ class OWNSession:
     def _negotiating(self) -> bool:
         """True while any ``connect()`` or ``test_connection()`` call is mid-negotiation."""
         return self._negotiating_count > 0
+
+    @property
+    def _stream_unnegotiated(self) -> bool:
+        """True when the published socket belongs to an in-flight negotiation."""
+        return (
+            self._stream_writer is not None
+            and id(self._stream_writer) in self._in_flight_writers
+        )
+
+    def _sync_negotiation_event(self) -> None:
+        """Keep ``_negotiation_done_event`` aligned with ``_stream_unnegotiated``."""
+        if self._stream_unnegotiated:
+            self._negotiation_done_event.clear()
+        else:
+            self._negotiation_done_event.set()
 
     @property
     def is_open(self) -> bool:
@@ -322,8 +357,8 @@ class OWNSession:
         # open connection before reading frames.
         bound = _NEGOTIATE_STREAMS.get()
         stream_reader = (
-            bound[1]
-            if bound is not None and bound[0] is self
+            bound.reader
+            if bound is not None and bound.session is self
             else self._stream_reader
         )
         assert stream_reader is not None
@@ -365,11 +400,21 @@ class OWNSession:
         connection = cls(gateway)
         return await connection.test_connection(raise_on_error=raise_on_error)
 
+    def _record_test_error(
+        self, error: OWNError | None, *, notify_auth: bool = False
+    ) -> None:
+        """Record a ``test_connection()`` error only when no live session is connected."""
+        if self.is_connected:
+            return
+        self._last_error = error
+        if notify_auth and isinstance(error, OWNAuthError):
+            self._notify_auth_error(error)
+
     async def test_connection(
         self, *, raise_on_error: bool = False
     ) -> dict[str, Any]:
         assert self._gateway is not None
-        self._last_error = None
+        self._record_test_error(None)
         retry_count = 0
         retry_timer = 1
 
@@ -384,7 +429,7 @@ class OWNSession:
                         "Test session connection still refused after 3 attempts",
                         reason="connection_error",
                     )
-                    self._last_error = err
+                    self._record_test_error(err)
                     if raise_on_error:
                         raise err
                     return {"Success": False, "Message": "connection_error"}
@@ -409,7 +454,9 @@ class OWNSession:
         try:
             try:
                 self._negotiating_count += 1
-                stream_token = _NEGOTIATE_STREAMS.set((self, reader, writer))
+                stream_token = _NEGOTIATE_STREAMS.set(
+                    _NegotiateContext(self, reader, writer)
+                )
                 try:
                     result = await self._negotiate()
                 finally:
@@ -417,9 +464,7 @@ class OWNSession:
                     self._negotiating_count -= 1
                 if not result.get("Success"):
                     err = _negotiation_error_to_exception(result.get("Message"))
-                    self._last_error = err
-                    if isinstance(err, OWNAuthError):
-                        self._notify_auth_error(err)
+                    self._record_test_error(err, notify_auth=True)
                     if raise_on_error:
                         raise err
                 return result
@@ -433,7 +478,7 @@ class OWNSession:
                     "Negotiation reset while opening session",
                     reason="password_retry",
                 )
-                self._last_error = err
+                self._record_test_error(err)
                 if raise_on_error:
                     raise err from None
                 return {"Success": False, "Message": "password_retry"}
@@ -464,7 +509,7 @@ class OWNSession:
                         reason="connection_error",
                     )
                 )
-                self._last_error = err
+                self._record_test_error(err)
                 if raise_on_error:
                     raise err from error
                 return {"Success": False, "Message": "connection_error"}
@@ -473,6 +518,15 @@ class OWNSession:
             # descriptor without touching any live session streams or state.
             with contextlib.suppress(Exception):
                 await self._close_attempt_writer(writer)
+
+    def _connect_aborted(self, *, raise_on_error: bool) -> dict[str, Any]:
+        """Return or raise ``connection_closed`` for a closed or superseded ``connect()``."""
+        if raise_on_error:
+            raise OWNConnectionError(
+                "Session closed or superseded during connect",
+                reason="connection_closed",
+            )
+        return {"Success": False, "Message": "connection_closed"}
 
     async def connect(
         self, *, raise_on_error: bool = False
@@ -484,13 +538,29 @@ class OWNSession:
         self._last_error = None
 
         # The cap ``OWNCommandSession.send()`` sets belongs to this one call.
-        # It is taken out of the context here, before any callback runs: a
-        # task started by a callback during this ``connect()``
+        # It is taken out of the context here, before any await or callback
+        # runs: a task started by a callback during this ``connect()``
         # (``on_auth_error``, ``on_state_change``) copies the context, and
         # would keep a cap of 1 for every ``connect()`` it makes later.
         send_cap = _CONNECT_MAX_ATTEMPTS.get()
         if send_cap is not None:
             _CONNECT_MAX_ATTEMPTS.set(None)
+
+        # Close any prior unowned socket before opening a replacement so
+        # re-connecting an already-open session neither leaks the old socket
+        # (ResourceWarning) nor leaves is_open=True after a failed dial.
+        # In-flight sockets belonging to an overlapping connect() remain owned
+        # by that attempt and are closed when it exits.
+        if (
+            self._stream_writer is not None
+            and id(self._stream_writer) not in self._in_flight_writers
+        ):
+            prior_writer = self._detach_streams()
+            with contextlib.suppress(Exception):
+                await self._close_detached_writer(prior_writer)
+            if attempt_seq != self._connect_attempt_seq:
+                return self._connect_aborted(raise_on_error=raise_on_error)
+
         max_attempts = (
             send_cap
             or self._connect_max_attempts_override
@@ -517,19 +587,28 @@ class OWNSession:
                     asyncio.open_connection(host, port),
                     timeout=CONNECT_TIMEOUT,
                 )
+                if attempt_seq != self._connect_attempt_seq:
+                    with contextlib.suppress(Exception):
+                        await self._close_detached_writer(writer)
+                    return self._connect_aborted(raise_on_error=raise_on_error)
                 attempt_writer = writer
-                if attempt_seq == self._connect_attempt_seq:
-                    self._stream_reader = reader
-                    self._stream_writer = writer
-                    self._apply_tcp_keepalive()
+                self._in_flight_writers[id(writer)] = writer
+                self._stream_reader = reader
+                self._stream_writer = writer
+                self._sync_negotiation_event()
+                self._apply_tcp_keepalive()
                 self._record_negotiation_target(
                     host, port, self._gateway.password
                 )
                 self._negotiating_count += 1
-                self._negotiation_close_is_routine = (
-                    retry_count == 0 and max_attempts > 1
+                stream_token = _NEGOTIATE_STREAMS.set(
+                    _NegotiateContext(
+                        self,
+                        reader,
+                        writer,
+                        close_is_routine=(retry_count == 0 and max_attempts > 1),
+                    )
                 )
-                stream_token = _NEGOTIATE_STREAMS.set((self, reader, writer))
                 try:
                     result = await self._negotiate()
                 except BaseException:
@@ -538,8 +617,9 @@ class OWNSession:
                     # that bypasses the retry handlers below) without
                     # disturbing a newer overlapping connect()'s streams.
                     if self._stream_writer is writer:
-                        self._stream_reader = None
-                        self._stream_writer = None
+                        self._detach_streams()
+                    self._in_flight_writers.pop(id(writer), None)
+                    self._sync_negotiation_event()
                     writer.close()
                     with contextlib.suppress(Exception):
                         await writer.wait_closed()
@@ -548,18 +628,19 @@ class OWNSession:
                 finally:
                     _NEGOTIATE_STREAMS.reset(stream_token)
                     self._negotiating_count -= 1
-                    self._negotiation_close_is_routine = False
                 if result.get("Success"):
                     if (
                         attempt_seq == self._connect_attempt_seq
                         and self._stream_writer is writer
                     ):
+                        self._in_flight_writers.pop(id(writer), None)
+                        self._sync_negotiation_event()
                         self._last_error = None
                         self._set_connected(True)
-                    else:
-                        with contextlib.suppress(Exception):
-                            await self._close_attempt_writer(writer)
-                    return result
+                        return result
+                    with contextlib.suppress(Exception):
+                        await self._close_attempt_writer(writer)
+                    return self._connect_aborted(raise_on_error=raise_on_error)
                 # Negotiation completed but was rejected.
                 msg = result.get("Message")
                 last_attempt_error = _negotiation_error_to_exception(msg)
@@ -572,10 +653,9 @@ class OWNSession:
                     )
                     if attempt_seq == self._connect_attempt_seq:
                         self._last_error = last_attempt_error
-                    self._on_fatal_negotiation_error(msg, last_attempt_error)
-                    if isinstance(last_attempt_error, OWNAuthError):
-                        self._notify_auth_error(last_attempt_error)
-                    if attempt_seq == self._connect_attempt_seq:
+                        self._on_fatal_negotiation_error(msg, last_attempt_error)
+                        if isinstance(last_attempt_error, OWNAuthError):
+                            self._notify_auth_error(last_attempt_error)
                         self._set_connected(False)
                     # The TCP connection survived the rejected negotiation:
                     # release only this attempt's socket without disturbing a
@@ -623,9 +703,10 @@ class OWNSession:
             # decided below, so a retry that succeeds never flaps the consumer.
             with contextlib.suppress(Exception):
                 await self._close_attempt_writer(attempt_writer)
+            if attempt_seq != self._connect_attempt_seq:
+                return self._connect_aborted(raise_on_error=raise_on_error)
             if retry_count >= max_attempts:
-                if attempt_seq == self._connect_attempt_seq:
-                    self._last_error = last_attempt_error
+                self._last_error = last_attempt_error
                 if max_attempts > 1:
                     self._logger.warning(
                         "%s %s session could not be established after %d attempts; "
@@ -634,8 +715,7 @@ class OWNSession:
                         self._type.capitalize(),
                         max_attempts,
                     )
-                if attempt_seq == self._connect_attempt_seq:
-                    self._set_connected(False)
+                self._set_connected(False)
                 if raise_on_error:
                     raise last_attempt_error
                 return None
@@ -650,6 +730,8 @@ class OWNSession:
                 max_attempts,
             )
             await asyncio.sleep(wait)
+            if attempt_seq != self._connect_attempt_seq:
+                return self._connect_aborted(raise_on_error=raise_on_error)
 
     async def _reconnect(self) -> dict[str, Any] | None:
         """Tear down a (likely broken) connection and open a fresh one.
@@ -675,8 +757,47 @@ class OWNSession:
         ``_close_streams()`` instead so a transient reconnect does not flap
         the consumer-facing state.
         """
+        self._connect_attempt_seq += 1
+        close_seq = self._connect_attempt_seq
+        extra_writers = [
+            writer
+            for writer in self._in_flight_writers.values()
+            if writer is not self._stream_writer
+        ]
+        self._in_flight_writers.clear()
         await self._close_streams()
-        self._set_connected(False)
+        for writer in extra_writers:
+            with contextlib.suppress(Exception):
+                await self._close_detached_writer(writer)
+        if self._connect_attempt_seq == close_seq:
+            self._set_connected(False)
+
+    def _detach_streams(self) -> asyncio.StreamWriter | None:
+        """Clear and return the active writer without awaiting teardown."""
+        writer = self._stream_writer
+        self._stream_reader = None
+        self._stream_writer = None
+        if writer is not None:
+            self._in_flight_writers.pop(id(writer), None)
+        self._sync_negotiation_event()
+        return writer
+
+    async def _close_detached_writer(
+        self,
+        writer: asyncio.StreamWriter | None,
+        *,
+        log_closed: bool = False,
+    ) -> None:
+        """Close an already-detached writer, ignoring transport teardown errors."""
+        if writer is not None:
+            writer.close()
+            # The peer may already be gone; we only need it marked closed.
+            with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+                await writer.wait_closed()
+        if log_closed and self._gateway is not None:
+            self._logger.debug(
+                "%s %s session closed.", self._log_id, self._type.capitalize()
+            )
 
     async def _close_attempt_writer(
         self, writer: asyncio.StreamWriter | None
@@ -684,30 +805,22 @@ class OWNSession:
         """Release one attempt's socket without disturbing a newer attempt's streams."""
         if writer is None:
             return
-        if self._stream_writer is writer:
-            await self._close_streams()
-            return
-        writer.close()
-        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
-            await writer.wait_closed()
+        try:
+            if self._stream_writer is writer:
+                await self._close_streams()
+                return
+            await self._close_detached_writer(writer)
+        finally:
+            self._in_flight_writers.pop(id(writer), None)
+            self._sync_negotiation_event()
 
     async def _close_streams(self) -> None:
         """Release the socket without touching the connected flag."""
 
         # May be invoked on an empty instance, or on an already-broken socket:
         # be robust against Nones and against wait_closed() re-raising.
-        writer = self._stream_writer
-        self._stream_reader = None
-        self._stream_writer = None
-        if writer is not None:
-            writer.close()
-            # The peer may already be gone; we only need it marked closed.
-            with contextlib.suppress(OSError, asyncio.IncompleteReadError):
-                await writer.wait_closed()
-        if self._gateway is not None:
-            self._logger.debug(
-                "%s %s session closed.", self._log_id, self._type.capitalize()
-            )
+        writer = self._detach_streams()
+        await self._close_detached_writer(writer, log_closed=True)
 
     async def _negotiate(self) -> dict[str, Any]:
         """Negotiate one session within an absolute deadline."""
@@ -730,8 +843,8 @@ class OWNSession:
         # session bound to a gateway.
         assert self._gateway is not None
         bound = _NEGOTIATE_STREAMS.get()
-        if bound is not None and bound[0] is self:
-            stream_writer = bound[2]
+        if bound is not None and bound.session is self:
+            stream_writer = bound.writer
         else:
             assert (
                 self._stream_reader is not None
@@ -1002,9 +1115,14 @@ class OWNSession:
             # as a fatal error — so connect() retries it with back-off.
             error = True
             error_message = "connection_closed"
+            close_is_routine = (
+                bound.close_is_routine
+                if bound is not None and bound.session is self
+                else self._negotiation_close_is_routine
+            )
             log_close = (
                 self._logger.debug
-                if self._negotiation_close_is_routine
+                if close_is_routine
                 else self._logger.warning
             )
             log_close(
