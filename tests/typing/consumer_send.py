@@ -21,16 +21,19 @@ from OWNd.message import (
     OWNSceneCommand,
     is_who18_dimension_52_crash_form,
     is_who4_dimension_22_crash_form,
+    who4_bt_termo_crash_reason,
 )
 from OWNd.transport import AsyncSerialTransport, AsyncTcpTransport, OWNTransport
 
 
 def frame_is_refused(frame: str, raw: bytes) -> bool:
-    """A consumer may ask the destructive-frame guards itself before sending; both take str or bytes."""
+    """A consumer may ask the destructive-frame guards itself before sending; all take str or bytes."""
     return (
         is_who4_dimension_22_crash_form(frame)
         or is_who18_dimension_52_crash_form(frame)
         or is_who18_dimension_52_crash_form(raw)
+        or bool(who4_bt_termo_crash_reason(frame))
+        or bool(who4_bt_termo_crash_reason(raw))
     )
 
 

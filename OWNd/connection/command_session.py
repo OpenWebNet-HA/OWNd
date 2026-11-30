@@ -74,9 +74,9 @@ def destructive_frame_reason(frame: str) -> str | None:
     and ``AsyncSerialTransport.send`` (``AsyncTcpTransport.send`` goes through
     the session), so the paths cannot drift: the WHO 4 dimension 22 crash
     forms, the WHO 18 dimension 52 crash forms, the bare WHO 22 power frame,
-    and the ``bt_termo`` WHO 4 crash vectors (bare ``#`` WHERE, oversized
-    WHO / WHERE / dimension-write first value, and missing required arguments on
-    ``#14`` / ``#7`` writes).
+    and the ``bt_termo`` WHO 4 crash vectors (bare ``#`` WHAT / WHERE,
+    oversized WHO / WHAT / WHERE / dimension-write first value, and missing
+    required arguments on ``#14`` / ``#7`` writes).
     """
     if is_who4_dimension_22_crash_form(frame):
         return DESTRUCTIVE_FRAME_REASON

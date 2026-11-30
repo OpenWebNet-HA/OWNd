@@ -260,20 +260,35 @@ def test_p0_8_external_probe_unique_id(frame: str, expected_uid: str, expected_z
 @pytest.mark.parametrize(
     ("frame", "tag"),
     [
-        # CRASH-01: bare # in WHERE
+        # CRASH-01: bare # in WHERE or normal-command WHAT
         ("*#4*###", "CRASH-01"),
         ("*4*1*###", "CRASH-01"),
         ("*#4*#*0##", "CRASH-01"),
+        ("*#4*# #*0##", "CRASH-01"),
         ("*#4*#*#14*0215*1##", "CRASH-01"),
         ("*1*1*11##*#4*###", "CRASH-01"),
         ("*##*#4*#*#14*0215*1##", "CRASH-01"),
         ("*#4*#", "CRASH-01"),
         ("*#04*###", "CRASH-01"),
-        # CRASH-03: len(WHO) >= 5 (Extract_chi) or len(Extract_dove()) >= 10
+        ("*4*#*1##", "CRASH-01"),
+        ("*4*#*#0##", "CRASH-01"),
+        ("*4*###*1##", "CRASH-01"),
+        ("*4*# #*1##", "CRASH-01"),
+        # NUL-byte truncation and post-NUL frames
+        ("*#4*#\x001*0##", "CRASH-01"),
+        ("*#4*1*0##\x00*#4*#*0##", "CRASH-01"),
+        ("*#4*1*#14*0215\x00*1##", "CRASH-04"),
+        ("*#4*1*#7*1*1\x00*0200##", "CRASH-04"),
+        # CRASH-03: len(WHO) >= 5 (Extract_chi), len(Extract_dove()) >= 10, len(Extract_cosa()) >= 20
         ("*#00004*1*0##", "CRASH-03"),
         ("*00004*1*1##", "CRASH-03"),
         ("*#4*1234567890*0##", "CRASH-03"),
         ("*4*1*#012345678##", "CRASH-03"),
+        ("*#4*#123456789*0##", "CRASH-03"),
+        ("*#4* #123456789*0##", "CRASH-03"),
+        ("*4*12345678901234567890*1##", "CRASH-03"),
+        ("*4*312#0215#12345678901*#0##", "CRASH-03"),
+        ("*4*12345678901234567890##", "CRASH-03"),
         # CRASH-03: dim write len(V0) >= 5
         ("*#4*1*#14*00215*1##", "CRASH-03"),
         ("*#4*1*#0*12345##", "CRASH-03"),
@@ -285,7 +300,7 @@ def test_p0_8_external_probe_unique_id(frame: str, expected_uid: str, expected_z
         ("*#4*1*#14*0200*##", "CRASH-04"),
         ("*#4*1*#14*0200*###", "CRASH-04"),
         ("*#4*#0*#14*0200##", "CRASH-04"),
-        # CRASH-04: #7 setpoint M*F without 3rd arg (including trailing ### and atoi()==0 bypasses)
+        # CRASH-04: #7 setpoint M*F without 3rd arg (including trailing ###, atoi()==0, and ILP32/LP64 strtol wrap/clamp)
         ("*#4*1*#7*0*1##", "CRASH-04"),
         ("*#4*1*#7*1*1##", "CRASH-04"),
         ("*#4*1*#7*2*1##", "CRASH-04"),
@@ -298,6 +313,12 @@ def test_p0_8_external_probe_unique_id(frame: str, expected_uid: str, expected_z
         ("*#4*1*#7**1##", "CRASH-04"),
         ("*#4*1*#7**31##", "CRASH-04"),
         ("*#4*1*#7*1*-1##", "CRASH-04"),
+        ("*#4*1*#7*1*4294967297##", "CRASH-04"),
+        ("*#4*1*#7**4294967297##", "CRASH-04"),
+        ("*#4*1*#7*0*4294967327##", "CRASH-04"),
+        ("*#4*1*#7*1*2147483648##", "CRASH-04"),
+        ("*#4*1*#7*1*999999999999999999999##", "CRASH-04"),
+        ("*#4*1*#7*1*-999999999999999999999##", "CRASH-04"),
     ],
 )
 def test_p1_9_bt_termo_crash_frames_refused(frame: str, tag: str) -> None:
@@ -318,17 +339,28 @@ def test_p1_9_bt_termo_crash_frames_refused(frame: str, tag: str) -> None:
         "*#4*99#9#4#99##"[:12] + "##",  # safe shorter frame
         str(OWNHeatingCommand.actuators_status("#10#1#4#01")),  # 10-char routed WHERE (Extract_dove == '#10')
         "*#4*11#4#01#12##",  # QEMU-verified non-crashing (Extract_dove == '11')
+        "*#4*#12345678*0##",  # 9-byte Extract_dove == '#12345678'
+        "*#4*##123456789*0##",  # '##' terminates frame at '*#4*##' (QEMU-verified nack, silent on F461)
+        "*4*1234567890123456789*1##",  # 19-char normal WHAT (boundary below 20-byte cosa buffer)
+        "*4*1234567890123456789##",  # 19-char 2-field normal WHAT
+        "*4*312#0215#05*#0##",
+        "*4##",
         "*#4*1*#14*0215*1##",
         "*#4*#1*#14*0215*3##",
         "*#4*#23#1*#14*0250*3##",
         "*#4*1*#11*3##",
         "*#4*1*#7*1*1*0215##",
+        "*#4*1*#7*1*4294967297*0200##",  # 3rd value present (QEMU-verified out on F461)
+        "*#4*1*#7*1*6##",
+        "*#4*1*#7*1*4294967302##",  # LP64 wrap -> 6 (> 5)
+        "*#4*1*#7*0*2147483648##",  # LP64 wrap -> -2147483648 -> "0-2147483648" -> 0 (QEMU-verified out)
         "*#4*1*#7*1*3##",
         "*#4*1*#7*1*4##",
         "*#4*1*#7*0*5##",
         "*#4*1*#7*1*0##",
         "*#4*1*#7*1*31##",
         "*#4*1*#7*1*32##",
+        "*#4*1*#7*4*1##",  # M > 3
         "*#4*#0*#30*25*12*2026##",
         "*#4*#0*#31*14*30##",
         "*#4*#0*#32*02*00##",
@@ -336,6 +368,8 @@ def test_p1_9_bt_termo_crash_frames_refused(frame: str, tag: str) -> None:
         "*#4*3#45#1*#22*3**1*1##",
         "*#1*11*#4*01##",
         "*1*1*11##",
+        "*1*#*11##",
+        "*1*12345678901234567890*11##",
         "*##",
         "*#4##",
         "*4*1##",
@@ -351,7 +385,15 @@ def test_p1_9_valid_frames_not_refused(frame: str) -> None:
 @pytest.mark.asyncio
 async def test_p1_9_command_session_and_serial_block_bt_termo_crashes() -> None:
     gw = OWNGateway({"address": "127.0.0.1", "port": 20000})
-    for bad in ("*#4*###", "*#4*1*#14*0200##", "*#4*1*#14*00215*1##", "*#4*1*#7*1*1##"):
+    for bad in (
+        "*#4*###",
+        "*4*#*1##",
+        "*4*12345678901234567890*1##",
+        "*#4*1*#14*0200##",
+        "*#4*1*#14*00215*1##",
+        "*#4*1*#7*1*1##",
+        "*#4*1*#7*1*4294967297##",
+    ):
         with pytest.raises(OWNProtocolError) as exc:
             await OWNCommandSession.send_to_gateway(bad, gw, raise_on_error=True)
         assert exc.value.reason == "destructive_frame"

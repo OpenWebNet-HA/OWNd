@@ -210,6 +210,7 @@ def is_who4_dimension_22_crash_form(frame: object) -> bool:
 
 _C_ATOI_REGEX = re.compile(r"^\s*([+-]?[0-9]+)", re.ASCII)
 _WHO4_FRAME_WHO_REGEX = re.compile(r"^\s*\+?0*4\s*\Z", re.ASCII)
+_HASH_OR_WS_ONLY_REGEX = re.compile(r"^[#\s]+\Z", re.ASCII)
 # Split multi-frame strings on the final ``##`` of each frame so a bare ``#``
 # WHERE (``*#4*###`` or ``*4*1*###``) keeps its ``#`` inside the frame chunk
 # instead of splitting the first two ``#`` characters off.
@@ -222,6 +223,24 @@ def _c_atoi(token: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _c_strtol_int32_variants(token: str) -> tuple[int, ...]:
+    """Return signed 32-bit ``(int)strtol(token, NULL, 10)`` on ILP32 and LP64."""
+    val = _c_atoi(token)
+    if val is None:
+        return (0,)
+    ilp32 = max(-0x8000_0000, min(0x7FFF_FFFF, val))
+    clamped64 = max(-0x8000_0000_0000_0000, min(0x7FFF_FFFF_FFFF_FFFF, val))
+    lp64 = ((clamped64 + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000
+    return (ilp32,) if ilp32 == lp64 else (ilp32, lp64)
+
+
+def _extract_dove_len(where: str) -> int:
+    """Length of ``Extract_dove()`` after ``Assegna_livello_interfaccia()``."""
+    if where.startswith("#"):
+        return 1 + len(where.lstrip("#").split("#", 1)[0])
+    return len(where.split("#", 1)[0])
+
+
 def who4_bt_termo_crash_reason(frame: object) -> str | None:
     """Return a refusal reason if ``frame`` hits a known ``bt_termo`` crash, else ``None``.
 
@@ -229,21 +248,33 @@ def who4_bt_termo_crash_reason(frame: object) -> str | None:
     ``bt_termo`` firmware disassembly (own-firmware-oracle
     ``findings/bt-termo.md`` §6.1):
 
-    - ``CRASH-01``: Any WHO 4 frame whose WHERE is bare ``#`` (or ``#``-only),
-      causing a NULL vector dereference (``SIGSEGV``) in ``OpenMsg::where()``.
-    - ``CRASH-03``: Any WHO 4 frame with ``len(WHO) >= 5`` (5-byte ``Extract_chi()``
-      stack buffer ``__strcpy_chk`` abort at ``0x6ee8``), ``len(Extract_dove()) >= 10``
-      (primary WHERE token before sub-address ``#``; 10-byte ``dove`` stack buffer
-      ``__strcpy_chk`` abort at ``0x6efc``), or any WHO 4 dimension write whose first
-      value field ``V0`` has ``len(V0) >= 5`` (5-byte stack buffer
-      ``__strcpy_chk`` abort at ``0x7c54``).
+    - ``CRASH-01``: Any WHO 4 frame whose ``WHERE`` is bare ``#`` (or
+      ``#``/whitespace-only), or any WHO 4 normal command whose ``WHAT`` is
+      bare ``#`` (or ``#``/whitespace-only), causing an empty-vector
+      dereference (``SIGSEGV``) in ``OpenMsg::where()`` or ``OpenMsg::what()``.
+    - ``CRASH-03``: Any WHO 4 frame with ``len(WHO) >= 5`` (5-byte
+      ``Extract_chi()`` stack buffer ``__strcpy_chk`` abort at ``0x6ee8``),
+      ``len(Extract_dove()) >= 10`` (primary ``WHERE`` token before
+      sub-address ``#``; 10-byte ``dove`` stack buffer ``__strcpy_chk`` abort
+      at ``0x6efc``), any WHO 4 normal command with ``len(WHAT) >= 20``
+      (20-byte ``Extract_cosa()`` stack buffer ``__strcpy_chk`` abort at
+      ``0x7258``), or any WHO 4 dimension write whose first value field ``V0``
+      has ``len(V0) >= 5`` (5-byte stack buffer ``__strcpy_chk`` abort at
+      ``0x7c54``).
     - ``CRASH-04``: WHO 4 dimension write ``#14`` with fewer than 2 non-empty
-      values, or ``#7`` with ``M*F`` in ``{0*1, 1*1, 2*1, 3*1, 0*31}`` and fewer
-      than 3 non-empty values (uncaught ``std::runtime_error`` from
-      ``OpenMsg::whatArgN()``, ``SIGABRT``).
+      values, or ``#7`` with ``M*F`` in ``{0*1, 1*1, 2*1, 3*1, 0*31}``
+      (including ILP32 and LP64 ``(int32_t)strtol`` wrap/clamp values on
+      ``V1``) and fewer than 3 non-empty values (uncaught
+      ``std::runtime_error`` from ``OpenMsg::whatArgN()``, ``SIGABRT``).
     """
     raw = _decode_frame(frame)
-    for chunk in _FRAME_END_SPLIT_REGEX.split(raw):
+    raw_variants = (*raw.split("\x00"), raw) if "\x00" in raw else (raw,)
+    chunks = dict.fromkeys(
+        chunk
+        for variant in raw_variants
+        for chunk in (*_FRAME_END_SPLIT_REGEX.split(variant), *variant.split("##"))
+    )
+    for chunk in chunks:
         star = chunk.find("*")
         if star == -1:
             continue
@@ -260,23 +291,30 @@ def who4_bt_termo_crash_reason(frame: object) -> str | None:
                 "chi stack buffer (SIGABRT, CRASH-03)"
             )
 
+        if not is_dim and len(parts) >= 2:
+            what = parts[1]
+            if "#" in what and _HASH_OR_WS_ONLY_REGEX.match(what):
+                return (
+                    "WHO 4 normal command with bare '#' in WHAT dereferences an empty "
+                    "vector in bt_termo (SIGSEGV, CRASH-01)"
+                )
+            if len(what) >= 20:
+                return (
+                    "WHO 4 normal command WHAT of 20 or more characters overflows "
+                    "bt_termo's 20-byte cosa stack buffer (SIGABRT, CRASH-03)"
+                )
+
         if is_dim:
             where = parts[1] if len(parts) >= 2 else ""
         else:
             where = parts[2] if len(parts) >= 3 else ""
 
-        stripped_where = where.strip()
-        if stripped_where and "#" in stripped_where and not stripped_where.strip("#"):
+        if "#" in where and _HASH_OR_WS_ONLY_REGEX.match(where):
             return (
                 "WHO 4 frame with bare '#' in WHERE dereferences an empty vector "
                 "in bt_termo (SIGSEGV, CRASH-01)"
             )
-        primary_where = (
-            "#" + where[1:].split("#", 1)[0]
-            if where.startswith("#")
-            else where.split("#", 1)[0]
-        )
-        if len(primary_where) >= 10:
+        if max(_extract_dove_len(where), _extract_dove_len(where.lstrip())) >= 10:
             return (
                 "WHO 4 primary WHERE of 10 or more characters overflows bt_termo's 10-byte "
                 "dove stack buffer (SIGABRT, CRASH-03)"
@@ -305,19 +343,22 @@ def who4_bt_termo_crash_reason(frame: object) -> str | None:
                     "uncaught exception in bt_termo (SIGABRT, CRASH-04)"
                 )
         elif dim_num == 7 and len(values) >= 2:
-            # C atoi("") and atoi("abc") return 0, which matches M=0 in bt_termo's
-            # #7 handler (0x90b0): signed M <= 3 and (F <= 5 or F in {31, 32}),
-            # then 0x55f0(atoi(sprintf("%d%d", M, F))) calls whatArgN(2) for
-            # codes {1, 11, 21, 31} (including signed negative F like M=1, F=-1 -> "1-1" -> 1).
+            # C strtol("") and strtol("abc") return 0, which matches M=0 in
+            # bt_termo's #7 handler (0x90b0): signed M <= 3 and (F <= 5 or
+            # F in {31, 32}), then 0x55f0(strtol(sprintf("%d%d", M, F))) calls
+            # whatArgN(2) for codes {1, 11, 21, 31}. Evaluate both ILP32 and
+            # LP64 (int32_t)strtol(V1) variants so 64-bit wrap/clamp values
+            # (e.g. 2147483648, 4294967297, 999999999999999999999) are caught.
             m_val = _c_atoi(values[0])
             if m_val is None:
                 m_val = 0
-            f_val = _c_atoi(values[1])
             if (
                 m_val <= 3
-                and f_val is not None
-                and (f_val <= 5 or f_val in (31, 32))
-                and _c_atoi(f"{m_val}{f_val}") in (1, 11, 21, 31)
+                and any(
+                    (f_val <= 5 or f_val in (31, 32))
+                    and _c_atoi(f"{m_val}{f_val}") in (1, 11, 21, 31)
+                    for f_val in _c_strtol_int32_variants(values[1])
+                )
                 and (len(values) < 3 or not values[2].strip("# \t\r\n"))
             ):
                 return (
@@ -568,24 +609,27 @@ def _zone_address_and_name(
 class OWNHeatingEvent(OWNEvent):
     """A WHO 4 thermoregulation event or dimension reply.
 
-    Documentation context only (the decoding below is unchanged; no committed
-    plant trace exercises the other address classes). The published WHERE
-    table (Encyclopedia who-4-temperature-control/addressing.md "Published
-    functional WHERE forms") has ``0`` (all probes), ``1..99`` (the master
-    probe of zone ``1..99``, in stand-alone and central-unit plants alike),
-    ``001..099`` (all probes of a zone: ``1`` and ``001`` are not the same
-    address), ``PZZ`` (probe ``P`` 1..8 of zone ``ZZ``), ``#0`` (the central
-    unit) and ``#1..#99`` (a zone through the central unit); "Actuator
-    addressing" adds ``Z#N`` (actuator ``N`` 1..9 of zone ``Z``), and the
-    "MyHOME_Suite address rules" and "Historical central-unit variants"
-    sections add ``#0#C`` / ``#Z#C`` (four-zone central unit ``C``) and the
-    external probe ``N00``. A ``0#N`` is actuator ``N`` of zone 0 (a pump the
-    zones share), not zone ``N``. ``zone`` and ``unique_id`` keep their
-    long-standing values for every form (``001`` and ``1`` both give zone 1;
-    the actuator number is private to the DIMENSION 20 log), and the WHAT mode
+    The published WHERE table (Encyclopedia
+    who-4-temperature-control/addressing.md "Published functional WHERE
+    forms") has ``0`` (all probes), ``1..99`` (the master probe of zone
+    ``1..99``, in stand-alone and central-unit plants alike), ``001..099``
+    (all probes of a zone: ``1`` and ``001`` are not the same address),
+    ``PZZ`` (probe ``P`` 1..8 of zone ``ZZ``), ``#0`` (the central unit) and
+    ``#1..#99`` (a zone through the central unit); "Actuator addressing" adds
+    ``Z#N`` (actuator ``N`` 1..9 of zone ``Z``), and the "MyHOME_Suite
+    address rules" and "Historical central-unit variants" sections add
+    ``#0#C`` / ``#Z#C`` (four-zone central unit ``C``) and the external probe
+    ``N00`` (``100..900``). A ``0#N`` is actuator ``N`` of zone 0 (a pump the
+    zones share), not zone ``N``. ``zone`` keeps its long-standing value for
+    every form (``001`` and ``1`` both give zone 1; ``0``, ``#0``, ``0#N``
+    and external probes ``100..900`` give zone 0; the actuator number is
+    private to the DIMENSION 20 log), while ``unique_id`` preserves
+    ``4-100..4-900`` for external probes ``100..900`` (instead of colliding
+    with ``4-#0``), keeps ``4-#0`` for ``0``/``00``/``000``/``#0``/``0#N``,
+    and keeps ``4-<where>`` / ``4-<zone>`` for all other forms. The WHAT mode
     tables of this module (the hundreds digit selecting heating / conditioning
     / generic, the last two the manual / automatic / off / holiday / program
-    variants) are read as before. ``OWNMessage.parse`` routes a dimension
+    variants) are decoded as below. ``OWNMessage.parse`` routes a dimension
     write (``*#4*1*#7*...##``) to ``OWNHeatingCommand``; through
     ``OWNEvent.parse`` it is an event whose DIMENSION 7 / 30 / 31 / 32 readers
     skip a ``DIMENSION_WRITING`` frame (``message_type`` stays ``None``), as on
