@@ -67,9 +67,12 @@ class OWNEventSession(OWNSession):
         return result
 
     def _start_keepalive(self) -> None:
-        if self._keepalive_interval is None:
+        writer = self._stream_writer
+        if self._keepalive_interval is None or writer is None:
             return
-        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        if self._keepalive_task is not None and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(writer))
 
     async def _stop_keepalive(self) -> None:
         task = self._keepalive_task
@@ -80,15 +83,18 @@ class OWNEventSession(OWNSession):
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
-    async def _keepalive_loop(self) -> None:
+    async def _keepalive_loop(
+        self, writer: asyncio.StreamWriter | None = None
+    ) -> None:
         assert self._keepalive_interval is not None
+        target = writer if writer is not None else self._stream_writer
         try:
             while True:
                 await asyncio.sleep(self._keepalive_interval)
-                if self._stream_writer is None:
+                if target is None or self._stream_writer is not target:
                     return
-                self._stream_writer.write(EVENT_KEEPALIVE_FRAME)
-                await self._stream_writer.drain()
+                target.write(EVENT_KEEPALIVE_FRAME)
+                await target.drain()
                 self._logger.debug("%s Event session keepalive sent.", self._log_id)
         except asyncio.CancelledError:
             raise
@@ -96,14 +102,17 @@ class OWNEventSession(OWNSession):
             self._logger.warning(
                 "%s Event session keepalive failed (%s).", self._log_id, error
             )
-            if self._stream_writer is not None:
-                self._stream_writer.close()
+            if target is not None:
+                target.close()
 
     async def _close_streams(self) -> None:
         # Both the explicit close() and an internal recycle go through here,
-        # so the keepalive can never outlive the socket it writes to.
+        # so the keepalive can never outlive the socket it writes to. Detach
+        # the active writer synchronously before yielding in _stop_keepalive()
+        # so a concurrent connect() cannot have its newer socket closed here.
+        writer = self._detach_streams()
         await self._stop_keepalive()
-        await super()._close_streams()
+        await self._close_detached_writer(writer, log_closed=True)
 
     @classmethod
     async def connect_to_gateway(
@@ -167,19 +176,26 @@ class OWNEventSession(OWNSession):
         connectivity it transparently reconnects and returns None for that
         cycle; the caller simply calls it again.
         """
-        if self._stream_reader is None:
+        while self._stream_unnegotiated:
+            await self._negotiation_done_event.wait()
+        reader = self._stream_reader
+        if reader is None:
             # No live connection (e.g. a previous reconnect attempt gave up).
             self._logger.warning(
                 "%s Event session not connected, reconnecting...",
                 self._log_id,
             )
             result = await self._reconnect_and_check_auth(raise_on_auth_error)
-            if self._stream_reader is None:
+            if self._stream_reader is None and not (
+                isinstance(result, Mapping)
+                and result.get("Message") == "connection_closed"
+            ):
                 # Still no stream: connect() gave up or failed fatally and
                 # returned IMMEDIATELY (its internal back-off only covers the
                 # transient retries). Pause here, otherwise the caller's read
                 # loop would re-enter this branch instantly and flood the
-                # gateway with connection attempts.
+                # gateway with connection attempts. Skip the pause when
+                # connect() was explicitly aborted by close() or superseded.
                 pause = (
                     RECONNECT_PAUSE_FATAL
                     if isinstance(result, Mapping)
@@ -194,66 +210,61 @@ class OWNEventSession(OWNSession):
                 await asyncio.sleep(pause)
             return None
         try:
-            read = self._stream_reader.readuntil(OWNSession.SEPARATOR)
+            read = reader.readuntil(OWNSession.SEPARATOR)
             if self._inactivity_timeout is not None:
                 data = await asyncio.wait_for(read, timeout=self._inactivity_timeout)
             else:
                 data = await read
-        except TimeoutError:
-            self._logger.warning(
-                "%s No bus traffic for %ss; assuming stale connection, reconnecting...",
-                self._log_id,
-                self._inactivity_timeout,
-            )
-            await self._reconnect_and_check_auth(raise_on_auth_error)
-            return None
-        except asyncio.LimitOverrunError:
-            self._logger.warning(
-                "%s Received oversized or garbage frame, dropping connection and reconnecting...",
-                self._log_id,
-            )
-            await self._reconnect_and_check_auth(raise_on_auth_error)
-            return None
-        except (
-            asyncio.IncompleteReadError,
-            ConnectionError,
-            OSError,
-        ):
-            # Covers EOF, RST (ConnectionResetError), aborted connections and
-            # other socket errors: reconnect in all cases. A single drop is
-            # routine (MH200/MH201 recycle the session every hour) and is
-            # logged at DEBUG so healthy reconnects do not alarm downstream
-            # consumers; only a burst of drops is escalated to WARNING.
-            now = time.monotonic()
-            self._recent_drops = [
-                t for t in self._recent_drops if now - t < DROP_BURST_WINDOW
-            ]
-            self._recent_drops.append(now)
-            if len(self._recent_drops) >= DROP_BURST_COUNT and (
-                self._last_drop_warning is None
-                or now - self._last_drop_warning >= DROP_WARNING_INTERVAL
-            ):
-                # Report the span the drops actually covered, not the window
-                # they were measured in: three drops five seconds apart is a
-                # very different symptom from three spread over ten minutes.
+        except Exception as error:  # pylint: disable=broad-except
+            if self._stream_reader is not reader:
+                return None
+            if isinstance(error, TimeoutError):
                 self._logger.warning(
-                    "%s Event connection dropped %d times in %.0fs; "
-                    "network may be unstable. Reconnecting...",
+                    "%s No bus traffic for %ss; assuming stale connection, reconnecting...",
                     self._log_id,
-                    len(self._recent_drops),
-                    now - self._recent_drops[0],
+                    self._inactivity_timeout,
                 )
-                self._last_drop_warning = now
+            elif isinstance(error, asyncio.LimitOverrunError):
+                self._logger.warning(
+                    "%s Received oversized or garbage frame, dropping connection and reconnecting...",
+                    self._log_id,
+                )
+            elif isinstance(
+                error, (asyncio.IncompleteReadError, ConnectionError, OSError)
+            ):
+                # Covers EOF, RST (ConnectionResetError), aborted connections and
+                # other socket errors: reconnect in all cases. A single drop is
+                # routine (MH200/MH201 recycle the session every hour) and is
+                # logged at DEBUG so healthy reconnects do not alarm downstream
+                # consumers; only a burst of drops is escalated to WARNING.
+                now = time.monotonic()
+                self._recent_drops = [
+                    t for t in self._recent_drops if now - t < DROP_BURST_WINDOW
+                ]
+                self._recent_drops.append(now)
+                if len(self._recent_drops) >= DROP_BURST_COUNT and (
+                    self._last_drop_warning is None
+                    or now - self._last_drop_warning >= DROP_WARNING_INTERVAL
+                ):
+                    # Report the span the drops actually covered, not the window
+                    # they were measured in: three drops five seconds apart is a
+                    # very different symptom from three spread over ten minutes.
+                    self._logger.warning(
+                        "%s Event connection dropped %d times in %.0fs; "
+                        "network may be unstable. Reconnecting...",
+                        self._log_id,
+                        len(self._recent_drops),
+                        now - self._recent_drops[0],
+                    )
+                    self._last_drop_warning = now
+                else:
+                    self._logger.debug(
+                        "%s Event connection lost, reconnecting...", self._log_id
+                    )
             else:
-                self._logger.debug(
-                    "%s Event connection lost, reconnecting...", self._log_id
+                self._logger.exception(
+                    "%s Event session crashed, reconnecting...", self._log_id
                 )
-            await self._reconnect_and_check_auth(raise_on_auth_error)
-            return None
-        except Exception:  # pylint: disable=broad-except
-            self._logger.exception(
-                "%s Event session crashed, reconnecting...", self._log_id
-            )
             await self._reconnect_and_check_auth(raise_on_auth_error)
             return None
 

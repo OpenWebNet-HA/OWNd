@@ -20,6 +20,7 @@ from .session import (
     RECONNECT_PAUSE_FATAL,
     _CONNECT_MAX_ATTEMPTS,
     _FATAL_NEGOTIATION_ERRORS,
+    _NEGOTIATE_STREAMS,
     _negotiation_error_to_exception,
 )
 from ..exceptions import (
@@ -187,6 +188,10 @@ class OWNCommandSession(OWNSession):
         elif isinstance(result, Mapping):
             self._hold_refused_login(result.get("Message"), seq, target_cell[0])
         return result
+
+    async def close(self) -> None:
+        self._connect_seq += 1
+        await super().close()
 
     def _record_negotiation_target(
         self, host: object, port: object, password: object
@@ -407,39 +412,46 @@ class OWNCommandSession(OWNSession):
         returned to the caller instead of being discarded.
         """
         collected: list[OWNMessage | str] = []
-        async with asyncio.timeout(COMMAND_TIMEOUT):
-            for _ in range(COMMAND_RESPONSE_MAX_FRAMES):
-                raw_response = await self._read_frame(COMMAND_TIMEOUT)
-                try:
-                    resulting_message = OWNMessage.parse(
-                        raw_response, gateway=self._gateway
-                    )
-                except (ValueError, IndexError, TypeError) as error:
-                    self._logger.warning(
-                        "%s Malformed command response %r: %s",
-                        self._log_id,
-                        raw_response,
-                        error,
-                    )
-                    resulting_message = None
-                if isinstance(resulting_message, OWNSignaling):
-                    if resulting_message.is_ack() or resulting_message.is_nack():
-                        return resulting_message, collected
+        # Mask any inherited _NEGOTIATE_STREAMS ContextVar (e.g. from a task
+        # spawned inside a subclass _negotiate() override) so command reads
+        # always use this session's active self._stream_reader.
+        streams_token = _NEGOTIATE_STREAMS.set(None)
+        try:
+            async with asyncio.timeout(COMMAND_TIMEOUT):
+                for _ in range(COMMAND_RESPONSE_MAX_FRAMES):
+                    raw_response = await self._read_frame(COMMAND_TIMEOUT)
+                    try:
+                        resulting_message = OWNMessage.parse(
+                            raw_response, gateway=self._gateway
+                        )
+                    except (ValueError, IndexError, TypeError) as error:
+                        self._logger.warning(
+                            "%s Malformed command response %r: %s",
+                            self._log_id,
+                            raw_response,
+                            error,
+                        )
+                        resulting_message = None
+                    if isinstance(resulting_message, OWNSignaling):
+                        if resulting_message.is_ack() or resulting_message.is_nack():
+                            return resulting_message, collected
+                        self._logger.debug(
+                            "%s Ignoring non-terminal signaling response `%s`.",
+                            self._log_id,
+                            resulting_message,
+                        )
+                        continue
+                    collected.append(resulting_message or raw_response)
                     self._logger.debug(
-                        "%s Ignoring non-terminal signaling response `%s`.",
+                        "%s Collected command response `%s`.",
                         self._log_id,
-                        resulting_message,
+                        collected[-1],
                     )
-                    continue
-                collected.append(resulting_message or raw_response)
-                self._logger.debug(
-                    "%s Collected command response `%s`.",
-                    self._log_id,
-                    collected[-1],
-                )
-        raise TimeoutError(
-            f"no signaling response within {COMMAND_RESPONSE_MAX_FRAMES} frames"
-        )
+            raise TimeoutError(
+                f"no signaling response within {COMMAND_RESPONSE_MAX_FRAMES} frames"
+            )
+        finally:
+            _NEGOTIATE_STREAMS.reset(streams_token)
 
     async def _read_signaling_response(self) -> OWNSignaling:
         """Read only the final signaling frame for backward compatibility."""
@@ -580,7 +592,7 @@ class OWNCommandSession(OWNSession):
             # socket and reopening below is not a replay. The same holds when
             # the gateway sent something before closing (an F461 2.0.11 sends
             # ``*#*0##`` 1 ms before its FIN).
-            if not self._negotiating and self._peer_closed():
+            if not self._stream_unnegotiated and self._peer_closed():
                 self._logger.debug(
                     "%s Command session was closed by the gateway while idle; "
                     "reopening it before `%s`.",
@@ -592,7 +604,7 @@ class OWNCommandSession(OWNSession):
             if (
                 self._stream_reader is None
                 or self._stream_writer is None
-                or self._negotiating
+                or self._stream_unnegotiated
             ):
                 now = time.monotonic()
                 refused_reason = self._refused_login_reason
@@ -661,7 +673,7 @@ class OWNCommandSession(OWNSession):
                     or not result.get("Success", False)
                     or self._stream_reader is None
                     or self._stream_writer is None
-                    or self._negotiating
+                    or self._stream_unnegotiated
                 ):
                     msg = result.get("Message") if isinstance(result, Mapping) else None
                     if isinstance(msg, str) and msg in _FATAL_NEGOTIATION_ERRORS:
@@ -672,7 +684,10 @@ class OWNCommandSession(OWNSession):
                             reason="connection_unavailable",
                         )
                     # Do not re-arm cooldown or close a newer concurrent connect()'s live socket.
-                    if self._connect_seq <= seq_before + 1 and not self._negotiating:
+                    if (
+                        self._connect_seq <= seq_before + 1
+                        and not self._stream_unnegotiated
+                    ):
                         self._last_reconnect_failure = time.monotonic()
                         await self._close_streams()
                         if self._connect_seq <= seq_before + 1:
