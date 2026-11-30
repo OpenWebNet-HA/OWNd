@@ -674,7 +674,6 @@ class AsyncSerialTransport(OWNTransport):
                 self._pending_frames = []
                 self._pending_busy = False
                 self._pending_nack = False
-                should_retry = False
 
                 try:
                     wire_text = self._apply_tx_quirks(text, msg_obj)
@@ -706,7 +705,6 @@ class AsyncSerialTransport(OWNTransport):
                                     attempt,
                                     max_attempts,
                                 )
-                                should_retry = True
                             else:
                                 self._logger.warning(
                                     "%s Gateway busy (`*#*6##` + `*#*0##`) rejected `%s`.",
@@ -790,8 +788,7 @@ class AsyncSerialTransport(OWNTransport):
                     self._pending_busy = False
                     self._pending_nack = False
 
-                if should_retry:
-                    await asyncio.sleep(BUSY_RETRY_DELAY)
+                await asyncio.sleep(BUSY_RETRY_DELAY)
 
         return None  # pragma: no cover
 

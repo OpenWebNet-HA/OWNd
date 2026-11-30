@@ -1153,7 +1153,7 @@ async def test_serial_transport_boot_noise_callbacks_errors_and_reconnect():
             await transport.send("*1*1*12##", raise_on_error=True)
         assert getattr(exc_lost.value, "reason", None) == "connection_lost"
 
-    # Handshake succeeding even when FW / IEEE queries return empty or non-matching replies
+    # Handshake succeeding even when FW / IEEE queries return empty (non-list) or unmatched-list replies
     pair_minimal = _FakeAsyncSerialPair(
         lambda tx: ["*#13**15*4##", "*#*1##"] if tx in ("*#13**16##", "*#13**12##") else ["*#*1##"]
     )
@@ -1166,6 +1166,47 @@ async def test_serial_transport_boot_noise_callbacks_errors_and_reconnect():
     assert t_minimal.firmware_version is None
     assert t_minimal.ieee_address is None
     await t_minimal.disconnect()
+
+    def unmatched_list_responder(tx: str) -> list[str]:
+        if tx == "*#13**16##":
+            return ["*#13**16##", "*#*1##"]
+        if tx == "*#13**12##":
+            return ["*#13**12*0*3*80*1*214*135##", "*#*1##"]
+        return ["*#*1##"]
+
+    pair_unmatched = _FakeAsyncSerialPair(unmatched_list_responder)
+    t_unmatched = AsyncSerialTransport("/dev/ttyUSB4", reconnect=False)
+    with patch(
+        "OWNd.transport.serial.open_serial_connection",
+        new=AsyncMock(return_value=(pair_unmatched, pair_unmatched)),
+    ):
+        assert await t_unmatched.connect() is True
+    assert t_unmatched.firmware_version is None
+    assert t_unmatched.ieee_address is None
+    await t_unmatched.disconnect()
+
+    # _reconnect_loop exits cleanly at loop condition when _open_and_handshake stops transport
+    t_rec_stop = AsyncSerialTransport("/dev/ttyUSB6", handshake=False, reconnect=True)
+    t_rec_stop._stopping = False
+    t_rec_stop._auto_reconnect_enabled = True
+
+    async def fail_and_stop(*, raise_on_error: bool = False) -> bool:
+        del raise_on_error
+        t_rec_stop._stopping = True
+        return False
+
+    with (
+        patch("OWNd.transport.serial.RECONNECT_BACKOFF_STEPS", (0.001,)),
+        patch.object(t_rec_stop, "_open_and_handshake", side_effect=fail_and_stop),
+    ):
+        await t_rec_stop._reconnect_loop()
+
+    # DIM 67 unsolicited scan count does not spawn restore task when disconnected
+    t_rec_stop._connected = False
+    t_rec_stop._scan_pending_supervisor = True
+    t_rec_stop._process_frame("*#13**67*2##")
+    assert t_rec_stop._scan_pending_supervisor is False
+    assert t_rec_stop._supervisor_restore_task is None
 
     # _reconnect_loop cancelled via disconnect() while sleeping
     t_rec_cancel = AsyncSerialTransport("/dev/ttyUSB5", handshake=False, reconnect=True)
