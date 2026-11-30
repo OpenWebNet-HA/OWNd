@@ -64,7 +64,7 @@ def test_firmware_oracle_integrity():
     data = load_firmware_oracle()
     assert data["format_version"] == "1.0.0"
     assert data["generator"] == "own-firmware-oracle"
-    assert data["schema_version"] == "1.1.0"
+    assert data["schema_version"] == "1.2.0"
 
     verdicts = data["verdicts"]
     canonical_verdicts = json.dumps(verdicts, sort_keys=True, separators=(",", ":"))
@@ -73,11 +73,12 @@ def test_firmware_oracle_integrity():
         f"Verdicts SHA-256 digest mismatch: {calculated_hash} != {data['verdicts_sha256']}"
     )
 
-    assert data["total_unique_inputs"] == len(verdicts) == 520
-    assert len(data["gateways"]) == 17
+    assert data["total_unique_inputs"] == len(verdicts) == 742
+    assert len(data["gateways"]) == 18
 
     gateway_names = {f"{g['product']} {g['version']}" for g in data["gateways"]}
     expected_gateways = {
+        "3488 030205",
         "3550 030020",
         "F450 020010",
         "F453 010100",
@@ -98,9 +99,9 @@ def test_firmware_oracle_integrity():
     }
     assert gateway_names == expected_gateways
 
-    # Verify 12 emulated gateways × 552-556 rows across 23 test suites (6,644 rows total)
+    # Verify 13 emulated gateways × 809 rows across 31 test suites (10,517 rows total)
     emulated_gateways = [g for g in data["gateways"] if g["status"] == "emulated"]
-    assert len(emulated_gateways) == 12
+    assert len(emulated_gateways) == 13
     catalogued_gateways = [g for g in data["gateways"] if g["status"] == "catalogued"]
     assert len(catalogued_gateways) == 5
     assert {g["product"] for g in catalogued_gateways} == {
@@ -112,25 +113,46 @@ def test_firmware_oracle_integrity():
     }
 
     total_rows = sum(len(entries) for entries in verdicts.values())
-    assert total_rows == 6644
+    assert total_rows == 10517
 
     for g in emulated_gateways:
         prod = g["product"]
         rows = [k for k, entries in verdicts.items() for e in entries if e.get("product") == prod]
-        assert len(rows) in (552, 556)
-        assert len(g["suites"]) == 23
+        assert len(rows) == 809
+        assert len(g["suites"]) == 31
+
+
+_ORACLE_CLOCK_PLACEHOLDERS = {
+    "{UTC}": "12",
+    "{M}": "34",
+    "{S}": "56",
+    "{W}": "01",
+    "{D}": "15",
+    "{MO}": "06",
+    "{Y}": "2026",
+}
+
+_EXPECTED_INVALID_TZ_CLOCK_FRAMES = frozenset({
+    "*#13**#0*14*30*00*0530##",
+    "*#13**#0*14*30*00*124##",
+    "*#13**#22*14*30*00*0530*03*21*10*2026##",
+    "*#13**0*{UTC}*{M}*{S}*0530##",
+})
+
+_HEX_BUS_FRAME_RE = re.compile(r"^(?:[0-9a-fA-F]{2} )*[0-9a-fA-F]{2}$")
 
 
 def test_emitted_own_frames_parseable_by_ownd():
     """Verify that every OpenWebNet frame emitted by real firmware parses cleanly in OWNd.
 
-    The fixture captures 140 unique authentic firmware-emitted frames across the fleet.
-    Key diagnostic examples include:
-    1. *1*19*74##: WHO 1 lighting diagnostic fault event (WHAT 19) emitted by MH200N.
-    2. *#1001*74*11*111110111111111111110111##: WHO 1001 diagnostic device mask emitted by MH200N.
-    3. *25*21#1*21##: WHO 25 CEN+ event emitted during test sweeps.
-    4. *25*31#1*339##: WHO 25 dry contact event emitted during test sweeps.
-    5. *#*0##: OWNSignaling NACK emitted during negative boundary tests.
+    The fixture captures 243 unique authentic firmware-emitted frames across the fleet:
+    - 238 frames (including 10 scrubbed WHO 13 clock readbacks after substituting their
+      oracle timestamp placeholders) parse cleanly into typed OWNMessage instances.
+    - 1 unset-EEPROM WHO 13 DIM 27 frame (``*#13**27*#*#*1##``) returns ``None`` because
+      empty ``#`` subfields are rejected by the parser.
+    - 4 intentionally invalid-timezone WHO 13 frames (``0530``, ``124``) from the
+      ``who13-clock`` / ``who13-clock-readback`` negative suites raise ``ValueError``
+      as pinned by ``tests/test_who13_ascii_values.py``.
     """
     all_emitted: set[str] = set()
     for _inp, entries in ALL_VERDICTS.items():
@@ -138,10 +160,26 @@ def test_emitted_own_frames_parseable_by_ownd():
             for own_frame in entry.get("emitted_own", []):
                 all_emitted.add(own_frame)
 
-    assert len(all_emitted) == 140
+    assert len(all_emitted) == 243
+    invalid_tz_seen: set[str] = set()
+    unparsed_seen: set[str] = set()
     for frame in all_emitted:
-        msg = OWNMessage.parse(frame)
-        assert msg is not None, f"Failed to parse authentic emitted frame {frame}"
+        candidate = frame
+        for placeholder, sample in _ORACLE_CLOCK_PLACEHOLDERS.items():
+            candidate = candidate.replace(placeholder, sample)
+        if frame in _EXPECTED_INVALID_TZ_CLOCK_FRAMES:
+            with pytest.raises(ValueError):
+                OWNMessage.parse(candidate)
+            invalid_tz_seen.add(frame)
+            continue
+        msg = OWNMessage.parse(candidate)
+        if msg is None:
+            unparsed_seen.add(frame)
+        else:
+            assert msg is not None, f"Failed to parse authentic emitted frame {frame}"
+
+    assert invalid_tz_seen == _EXPECTED_INVALID_TZ_CLOCK_FRAMES
+    assert unparsed_seen == {"*#13**27*#*#*1##"}
 
     assert "*1*19*74##" in all_emitted
     assert "*#1001*74*11*111110111111111111110111##" in all_emitted
@@ -203,17 +241,34 @@ def test_emitted_own_frames_parseable_by_ownd():
 
 
 def test_oracle_input_frames_ownd_parser_resilience():
-    """Verify OWNd parser resilience across all 520 unique input frames in the oracle index.
+    """Verify OWNd parser resilience across all 742 unique inputs in the oracle index.
 
     Guarantees that:
-    1. Zero input frames cause unhandled parser crashes (AttributeError, IndexError, ValueError).
-    2. All 520 frames parse into valid typed OWNMessage instances across all subsystems.
-    3. For all 520 parsed frames, msg.who matches the subsystem extracted from the frame syntax.
+    1. The 39 raw SCS bus-injection inputs (``thermo-four-zone-central`` and
+       ``who1-motion-detector``) are valid space-separated hex strings.
+    2. Among the 703 OpenWebNet inputs, zero unexpected parser crashes occur:
+       - 698 parse into valid typed ``OWNMessage`` instances whose ``msg.who`` matches
+         the frame syntax.
+       - 2 intentionally malformed empty-WHERE crash probes (``*#1*##``, ``*#3*##``)
+         return ``None``.
+       - 3 intentionally invalid-timezone clock write probes raise ``ValueError``.
     """
     parsed_count = 0
-    unparsed_count = 0
+    unparsed: set[str] = set()
+    invalid_tz: set[str] = set()
+    bus_rx_count = 0
 
     for frame in ALL_VERDICTS:
+        if _HEX_BUS_FRAME_RE.match(frame):
+            bus_rx_count += 1
+            continue
+
+        if frame in _EXPECTED_INVALID_TZ_CLOCK_FRAMES:
+            with pytest.raises(ValueError):
+                OWNMessage.parse(frame)
+            invalid_tz.add(frame)
+            continue
+
         try:
             msg = OWNMessage.parse(frame)
         except Exception as exc:  # noqa: BLE001
@@ -228,10 +283,16 @@ def test_oracle_input_frames_ownd_parser_resilience():
                 f"Parsed WHO mismatch for {frame}: got {msg.who}, expected {expected_who}"
             )
         else:
-            unparsed_count += 1
+            unparsed.add(frame)
 
-    assert parsed_count == 520
-    assert unparsed_count == 0
+    assert bus_rx_count == 39
+    assert parsed_count == 698
+    assert unparsed == {"*#1*##", "*#3*##"}
+    assert invalid_tz == {
+        "*#13**#0*14*30*00*0530##",
+        "*#13**#0*14*30*00*124##",
+        "*#13**#22*14*30*00*0530*03*21*10*2026##",
+    }
 
 
 def test_oracle_who8_inputs_parse_into_specialized_classes() -> None:
@@ -245,7 +306,7 @@ def test_oracle_who8_inputs_parse_into_specialized_classes() -> None:
             assert isinstance(msg, (OWNLockEvent, OWNLockCommand)), (
                 f"Expected OWNLockEvent/Command for {inp}, got {type(msg)}"
             )
-    assert who8_count == 59
+    assert who8_count == 61
 
 
 
@@ -305,7 +366,7 @@ def test_golden_corpus_bidirectional_cross_validation():
                     assert entry["verdict"] == "silent"
 
         elif fixture_id == "energy.req.unit.meter51":
-            for prod in ("MH202", "MyHomeServer1", "F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N"):
+            for prod in ("3488", "MH202", "MyHomeServer1", "F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N"):
                 assert by_product[prod]["reply"] == "ack"
                 assert by_product[prod]["verdict"] == "out"
             for prod in ("F450", "H4684", "MH200"):
@@ -318,21 +379,21 @@ def test_golden_corpus_bidirectional_cross_validation():
             for prod in ("F453", "F453AV", "F454", "F459", "MH202"):
                 assert by_product[prod]["reply"] == "ack"
                 assert by_product[prod]["verdict"] == "out"
-            assert by_product["F460"]["reply"] == "nack"
-            assert by_product["F460"]["verdict"] == "out"
-            assert by_product["F461"]["reply"] == "nack"
-            assert by_product["F461"]["verdict"] == "out"
+            for prod in ("3488", "F460", "F461"):
+                assert by_product[prod]["reply"] == "nack"
+                assert by_product[prod]["verdict"] == "out"
 
 
 def test_harness_limitations_classification():
-    """Explicitly identify and categorize test-harness limitations vs protocol verdicts.
+    """Explicitly identify and categorize firmware crash probes across the 31 suites.
 
-    With the upstream fix in own-firmware-oracle#48 (pruning boot-exiting translators and creating
-    /var/volatile/tmp/upnp), MH202 and F450 no longer segfault or crash on the earlier suites. The
-    only crash rows in the fixture are the 64 of the ``sound-who22-bare-power`` suite: the bare WHO 22
-    power frame (``*22*1*WHERE##`` / ``*22*0*WHERE##``, no ``#mmtype#area``) on F453, F453AV, F454,
-    F459, F460, F461, MH200N and MyHomeServer1, which is why ``is_who22_bare_power_frame`` refuses it
-    in the send layer; 0 timeouts are recorded.
+    Across all 13 emulated gateways × 31 suites (10,517 rows), 0 timeouts and 129
+    crash rows are recorded, all in five known crash suites:
+    - ``sound-who22-bare-power`` (72 rows across 9 gateways, incl. 3488)
+    - ``thermo-dim22`` (40 rows across 10 gateways)
+    - ``ownd-audit-frames`` (9 rows across 3488, F460, F461, MH202)
+    - ``who13-identification`` (6 rows on H4684 and MH200 for DIM 10–12)
+    - ``thermo-zone-requests`` (2 rows on MH202 for ``*#4*2#1##`` / ``*#4*2#4#01##``)
     """
     crashes: list[tuple[str, str, str]] = []
     timeouts: list[tuple[str, str, str]] = []
@@ -345,18 +406,31 @@ def test_harness_limitations_classification():
             elif verdict == "timeout":
                 timeouts.append((e["product"], e["suite"], frame))
 
+    assert len(crashes) == 129
+    crash_counts = Counter(suite for _, suite, _ in crashes)
+    assert crash_counts == {
+        "sound-who22-bare-power": 72,
+        "thermo-dim22": 40,
+        "ownd-audit-frames": 9,
+        "who13-identification": 6,
+        "thermo-zone-requests": 2,
+    }
     bare_who22 = re.compile(r"^\*22\*[01]\*[^*]+##$")
-    assert len(crashes) == 64
-    assert {s for _, s, _ in crashes} == {"sound-who22-bare-power"}
-    assert all(bare_who22.match(f) for _, _, f in crashes)
-    assert {p for p, _, _ in crashes} == {
-        "F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N", "MyHomeServer1",
+    who22_crashes = [(p, f) for p, s, f in crashes if s == "sound-who22-bare-power"]
+    assert all(bare_who22.match(f) for _, f in who22_crashes)
+    assert {p for p, _ in who22_crashes} == {
+        "3488", "F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N", "MyHomeServer1",
     }
     assert len(timeouts) == 0
 
 
 def test_multi_suite_divergence_bounded():
-    """Verify that cross-suite response divergence is bounded across suites."""
+    """Verify that cross-suite response divergence is bounded across suites.
+
+    Only ``who13-clock-readback`` on 3488 and MyHomeServer1 shows a reply-only
+    difference (``-`` vs ``ack``) for ``*#13**0##`` while still emitting the same
+    clock frame with ``verdict == "out"``.
+    """
     disagreements: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     for frame, entries in ALL_VERDICTS.items():
@@ -368,7 +442,10 @@ def test_multi_suite_divergence_bounded():
             if len(distinct_results) > 1:
                 disagreements[(prod, frame)] = prod_entries
 
-    assert len(disagreements) == 0
+    assert set(disagreements) == {("3488", "*#13**0##"), ("MyHomeServer1", "*#13**0##")}
+    for entries in disagreements.values():
+        assert all(e["verdict"] == "out" for e in entries)
+        assert {e["reply"] for e in entries} == {"ack", "-"}
 
 
 def test_energy_dimension_51_bus_dispatch_reconciliation():
@@ -396,7 +473,7 @@ def test_energy_dimension_51_bus_dispatch_reconciliation():
         assert e["bus_frames"][0].startswith("24 30 36 44")
 
     # Gateways with active energy daemons acknowledge and forward
-    for prod in ("F453", "F453AV", "F454", "F459", "F460", "F461", "MH202", "MyHomeServer1"):
+    for prod in ("3488", "F453", "F453AV", "F454", "F459", "F460", "F461", "MH202", "MyHomeServer1"):
         for e in by_prod[prod]:
             assert e["reply"] == "ack"
             assert e["verdict"] == "out"
@@ -472,12 +549,14 @@ def test_what19_fault_emitted_event():
 
 
 def test_all_gateway_responses_conform_to_openwebnet_protocol():
-    """Verify that every verdict entry adheres strictly to OpenWebNet framing rules."""
+    """Verify that every verdict entry adheres strictly to OpenWebNet or SCS hex framing rules."""
     valid_replies = {"ack", "nack", "-"}
     valid_verdicts = {"out", "silent", "timeout", "crash"}
 
     for inp, entries in ALL_VERDICTS.items():
-        assert inp.startswith("*") and inp.endswith("##"), f"Invalid input frame format: {inp}"
+        is_own_frame = inp.startswith("*") and inp.endswith("##")
+        is_hex_bus_frame = bool(_HEX_BUS_FRAME_RE.match(inp))
+        assert is_own_frame or is_hex_bus_frame, f"Invalid input frame format: {inp}"
         for entry in entries:
             assert entry["reply"] in valid_replies, (
                 f"Invalid reply '{entry['reply']}' for {inp} on {entry['product']}"
@@ -512,21 +591,22 @@ def test_firmware_nack_with_bus_forwarding():
                     entry.get("emitted_own", []),
                 ))
 
-    assert len(nack_and_out) == 1085
+    assert len(nack_and_out) == 2080
 
     counts = Counter(item[0] for item in nack_and_out)
-    assert counts["F460"] == 228
-    assert counts["F461"] == 228
-    assert counts["MyHomeServer1"] == 228
-    assert counts["MH202"] == 74
-    assert counts["F453"] == 53
-    assert counts["F453AV"] == 53
-    assert counts["MH200N"] == 53
-    assert counts["F454"] == 51
-    assert counts["F459"] == 51
-    assert counts["MH200"] == 24
-    assert counts["H4684"] == 23
-    assert counts["F450"] == 19
+    assert counts["3488"] == 346
+    assert counts["F460"] == 345
+    assert counts["F461"] == 345
+    assert counts["MyHomeServer1"] == 345
+    assert counts["F459"] == 98
+    assert counts["F454"] == 95
+    assert counts["F453"] == 93
+    assert counts["F453AV"] == 93
+    assert counts["MH200N"] == 93
+    assert counts["MH202"] == 77
+    assert counts["MH200"] == 52
+    assert counts["H4684"] == 50
+    assert counts["F450"] == 48
 
     for _product, _suite, _frame, bus_frames, emitted_own in nack_and_out:
         assert len(bus_frames) > 0 or len(emitted_own) > 0, (
@@ -569,9 +649,12 @@ def test_gateway_profiles_match_oracle_gateways():
 
     data = load_firmware_oracle()
     gateways = data.get("gateways", [])
-    assert len(gateways) == 17, "Expected all 17 gateway entries in oracle fixture"
+    assert len(gateways) == 18, "Expected all 18 gateway entries in oracle fixture"
 
-    generic_gateways = {"3550", "F450", "F459", "F460", "L4561N", "L4686SDK"}
+    # Only the two pure SCS bus peripherals (3550 central unit, L4561N IR
+    # stereo control) stay on GenericGatewayProfile; all 16 OpenWebNet gateways
+    # in this fixture now have dedicated binary-verified profiles.
+    generic_gateways = {"3550", "L4561N"}
 
     for gw in gateways:
         product = gw["product"]
@@ -600,13 +683,14 @@ def test_gateway_profiles_match_oracle_gateways():
 
 
 def test_multi_gateway_emulation_coverage():
-    """Verify that the 17 catalogued gateways have correct emulation status."""
+    """Verify that the 18 catalogued gateways have correct emulation status."""
     data = load_firmware_oracle()
     gateways = {g["product"]: g for g in data.get("gateways", [])}
-    assert len(gateways) == 17
+    assert len(gateways) == 18
 
-    # 12 gateways have full empirical emulation verdicts across all 22 test suites:
+    # 13 gateways have full empirical emulation verdicts across all 31 test suites:
     emulated_products = {
+        "3488",
         "F450",
         "F453",
         "F453AV",
@@ -622,7 +706,7 @@ def test_multi_gateway_emulation_coverage():
     }
     for p in emulated_products:
         assert gateways[p]["status"] == "emulated"
-        assert len(gateways[p]["suites"]) == 23
+        assert len(gateways[p]["suites"]) == 31
         assert len(gateways[p]["image_sha256"]) == 64
 
     # Catalogued auxiliary/bare-metal packages pending emulation:

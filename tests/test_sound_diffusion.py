@@ -792,7 +792,7 @@ def _decoded_bus_frames(row: dict[str, object]) -> list[str]:
     for bf in bus_frames:
         assert isinstance(bf, str)
         text = bytes.fromhex(bf.replace(" ", "")).decode("ascii").strip()
-        if text.startswith("$00"):
+        if text.startswith(("$00", "$10")):
             text = "$" + text[2:]
         decoded.append(text)
     return decoded
@@ -992,7 +992,7 @@ def test_who22_infeasible_input_validation() -> None:
 # myhome_trace_HL4684_all_2026-11-01T11-48-15.json). Nothing here reaches a
 # gateway.
 
-_WHO22_TUNER_ACK = ("F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N", "MyHomeServer1")
+_WHO22_TUNER_ACK = ("3488", "F453", "F453AV", "F454", "F459", "F460", "F461", "MH200N", "MyHomeServer1")
 _WHO22_TUNER_NACK = ("F450", "H4684", "MH200", "MH202")
 
 
@@ -1056,7 +1056,7 @@ def test_who22_seek_and_step_builders() -> None:
     ],
 )
 def test_who22_seek_and_step_frames_match_the_firmware_oracle(frame: str, bus: str) -> None:
-    """ACKed and put on the bus by the eight bt_multi tuner gateways of the oracle."""
+    """ACKed and put on the bus by the nine bt_multi tuner gateways of the oracle."""
     rows = {row["product"]: row for row in ORACLE[frame]}
     assert set(rows) == set(_WHO22_TUNER_ACK) | set(_WHO22_TUNER_NACK)
     for product in _WHO22_TUNER_ACK:

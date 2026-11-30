@@ -93,6 +93,16 @@ def test_gateway_normalizes_firmware_sequences() -> None:
     assert gateway.firmware is None
 
 
+def test_gateway_serial_profile_port_fallback_avoids_port_zero() -> None:
+    """Serial-only L4686SDK profile (default_port=0) still falls back to TCP 20000 for OWNGateway."""
+    gw_default = OWNGateway({"address": "192.0.2.1", "modelName": "L4686SDK"})
+    assert gw_default.profile.default_port == 0
+    assert gw_default.port == 20000
+
+    gw_explicit = OWNGateway({"address": "192.0.2.1", "port": 20001, "modelName": "L4686SDK"})
+    assert gw_explicit.port == 20001
+
+
 @pytest.mark.asyncio
 async def test_legacy_authentication_fails_closed_on_unexpected_frame() -> None:
     session, _ = make_session()

@@ -36,7 +36,7 @@ It powers the [Home Assistant MyHOME integration](https://github.com/OpenWebNet-
   - Periodic application-level keepalives and passive watchdogs.
   - Non-blocking bounded timeouts on handshakes and commands to prevent event loop stalls.
   - Multi-frame response collection for large bus status sweeps (up to 256 frames).
-- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, F452, F452V, F453, F453AV, F454, F455, F461, H4890, MH202, MH201, MH200, MH200N, and conservative generic fallbacks).
+- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, 3488, F450, F452, F452V, F453, F453AV, F454, F455, F459, F460, F461, H4684, H4890, MH202, MH201, MH200, MH200N, L4686SDK, and conservative generic fallbacks).
 - **Modern Python & Strict 100% Test Coverage**: Designed for Python **3.11+**, tested continuously against Python 3.11, 3.12, 3.13, and 3.14 with strict **100.0% line coverage** unconditionally enforced across all core modules.
 
 ---
@@ -104,19 +104,23 @@ Gateways have varying processing limitations, socket budgets, and pacing require
 |:---|:---:|:---:|:---:|:---|
 | **MyHomeServer1** | 4 sessions (2 default) | 20 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured |
 | **3488** | 2 sessions | 50 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured |
+| **F450** | 1 session | 100 ms | OS TCP only | Legacy password auth, BACnet/HVAC only (WHO 4 + 13/10xx) |
 | **F452** | 1 session | 150 ms | OS TCP only | Safe pacing, Auth unmeasured, Sound unmeasured |
 | **F452V** | 1 session | 150 ms | OS TCP only | Safe pacing, Auth unmeasured, Sound unmeasured |
-| **F453** | 1 session | 150 ms | OS TCP only | Safe pacing, Legacy password auth, Sound system (WHO 16) |
-| **F453AV** | 1 session | 150 ms | OS TCP only | Safe pacing, Legacy password auth, Sound system (WHO 16), CEN+ documented from FW 2.1.7 |
-| **F454** | 4 sessions | 50 ms | 90 s | HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16) |
-| **F455** | 4 sessions (2 default) | 50 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames |
+| **F453** | 1 session | 150 ms | OS TCP only | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **F453AV** | 1 session | 150 ms | OS TCP only | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5), CEN+ documented from FW 2.1.7 |
+| **F454** | 4 sessions | 50 ms | 90 s | HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **F455** | 4 sessions (2 default) | 50 ms | OS TCP only | HMAC-SHA1, Native transitions, Extended frames |
+| **F459** | 4 sessions | 50 ms | 90 s | HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **F460** | 4 sessions | 50 ms | 90 s | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured, Remote BlockWho on fw 2.0.12 |
 | **F461** | 4 sessions | 50 ms | 90 s | HMAC-SHA2, Native transitions, Extended frames, Sound unmeasured |
-| **H4684** | 1 session | 50 ms | OS TCP only | Legacy password auth, Sound system (WHO 16) |
+| **H4684** | 1 session | 50 ms | OS TCP only | Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
 | **H4890** | 1 session | 50 ms | OS TCP only | Auth unmeasured, Sound system (WHO 16), Burglar alarm (WHO 5) |
-| **MH202** | 2 sessions | 100 ms | OS TCP only | HMAC-SHA2, Extended frames, Sound unmeasured, Burglar alarm (WHO 5) |
-| **MH201** | 1 session | 100 ms | OS TCP only | Legacy password auth, Extended frames, Sound unmeasured, Clock diagnostics |
-| **MH200** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16) |
-| **MH200N** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16) |
+| **MH202** | 2 sessions | 100 ms | OS TCP only | HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **MH201** | 1 session | 100 ms | OS TCP only | Legacy password auth, Native transitions, Extended frames, Clock diagnostics |
+| **MH200** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **MH200N** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
+| **L4686SDK** | 1 session | 50 ms | N/A (serial) | Native transitions, Extended frames, Sound system (WHO 16), USB/RS-232 serial (no TCP/WHO 99) |
 | **Generic Gateway** | 1 session | 50 ms | OS TCP only | Conservative fallback |
 <!-- END_GATEWAY_PROFILES_TABLE -->
 
@@ -357,7 +361,7 @@ OWNd maintains an automated test suite with strict **100.0% line coverage** veri
 | [`OWNd/message/load.py`](OWNd/message/load.py) | **100%** | WHO 3: Load control, priority forcing, and central-unit measurement events/commands |
 | [`OWNd/message/scenario.py`](OWNd/message/scenario.py) | **100%** | WHO 0, WHO 9, WHO 17: Scenario activation, auxiliary commands, and MH200/MH202 scenes |
 | [`OWNd/message/sound.py`](OWNd/message/sound.py) | **100%** | WHO 16 & WHO 22: Sound system, advanced sound diffusion, F441 matrix routing and paging |
-| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 15 canonical hardware profiles |
+| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 19 canonical hardware profiles |
 | [`OWNd/transport/__init__.py`](OWNd/transport/__init__.py) | **100%** | Transport subpackage exports |
 | [`OWNd/transport/base.py`](OWNd/transport/base.py) | **100%** | Abstract transport layer and event listener notification contracts |
 | [`OWNd/transport/serial.py`](OWNd/transport/serial.py) | **100%** | Async Serial/USB transport for Legrand 3578 interface with in-band demux |

@@ -806,6 +806,29 @@ class TestGatewayDeviceTypes:
         assert evt3.brand == "5"
         assert evt3.line is None
 
+        # F450 (modobj 52, OWN-DEV-0138) and F460 (modobj 132, OWN-DEV-0207)
+        evt_f450 = OWNEvent.parse("*#1013**1*52*15*1*0##")
+        assert isinstance(evt_f450, OWNGatewayDiagnosticEvent)
+        assert evt_f450.device_type == "F450"
+        assert evt_f450.object_model == "52"
+
+        evt_f460 = OWNEvent.parse("*#1013**1*132*15*5*0##")
+        assert isinstance(evt_f460, OWNGatewayDiagnosticEvent)
+        assert evt_f460.device_type == "F460"
+        assert evt_f460.object_model == "132"
+
+        # Non-empty WHERE frames belong to remote SCS devices or Gen 2/3 libdiag.so
+        # D2S8E basicDiagnostics (WHERE="0") and must NOT be misclassified as local
+        # gateway identity.
+        for remote_frame in ("*#1013*260*1*19*15*5*0##", "*#1013*0*1*10*20*30##"):
+            evt_remote = OWNEvent.parse(remote_frame)
+            assert isinstance(evt_remote, OWNGatewayDiagnosticEvent)
+            assert evt_remote.device_type is None
+            assert evt_remote.object_model is None
+            assert evt_remote.n_conf is None
+            assert evt_remote.brand is None
+            assert evt_remote.line is None
+
         # Unknown object model
         evt_unk = OWNEvent.parse("*#1013**1*999##")
         assert isinstance(evt_unk, OWNGatewayDiagnosticEvent)

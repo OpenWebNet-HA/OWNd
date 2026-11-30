@@ -72,13 +72,15 @@ WHO13_DEVICE_TYPES: dict[str, str] = {
     "44": "MH200N",
     "51": "F454",
     # Code 200 is shared across modern gateways (F454, MyHomeServer1,
-    # MH202, F461, H4890; plus emulated F450/F459/F460 in trace-corpus.tsv)
-    # and MH201 (fw 3.3.6, 3.6.27; MyHOME #370, #466 and plant fixtures;
-    # catalogued on 030644 outside the Linux QEMU fleet). WHO 1013
-    # dimension 1 tells them apart (the MH201 on 3.6.27 answers only
-    # *#1013**1##, model 10, and NACKs *#1013*0*1##).
+    # MH202, F461, H4890; plus emulated F450/F459/F460 in trace-corpus.tsv),
+    # bare-metal F455 (fw 1.0.76 live + 1.1.2 flash 0x080116b6 = 0xC8),
+    # MH201 (fw 3.3.6, 3.6.27, 3.6.44; MyHOME #370, #466 and plant fixtures;
+    # catalogued on 030644 outside the Linux QEMU fleet), and 3488 (fw 3.2.5
+    # live + emulated 030205). WHO 1013 dimension 1 tells them apart (the
+    # MH201 on 3.6.27/3.6.44 and F455 on 1.0.76/1.1.2 answer only
+    # *#1013**1## — model 10 / model 8 — and NACK or bus-forward *#1013*0*1##).
     "200": (
-        "F454 / MyHomeServer1 / MH202 / F461 / H4890 / F450 / F459 / F460 / MH201 / 3488"
+        "F454 / F455 / MyHomeServer1 / MH202 / F461 / H4890 / F450 / F459 / F460 / MH201 / 3488"
     ),
 }
 
@@ -96,6 +98,9 @@ WHO1013_DEVICE_TYPES: dict[str, str] = {
     "10": "MH201",
     "11": "MHServer2",
     "12": "F453AV",
+    # Live BTicino F453 fw 2.0.10 (Discussion #856): *#1013**1*16*0*1*0##
+    # echoes its WHO 13 device type 16 alongside MHCatalogue.db code 42.
+    "16": "F453",
     "19": "H4684",
     "22": "F453",
     "23": "INTERF2FIP",
@@ -109,6 +114,8 @@ WHO1013_DEVICE_TYPES: dict[str, str] = {
     "42": "F453",
     "44": "MH200N",
     "51": "F454",
+    # MHCatalogue.db AS_ITEM_SYSTEM.modobj (id_system=26): OWN-DEV-0138 F450 / 003597.
+    "52": "F450",
     "54": "MH4892",
     "55": "MH4892C",
     "65": "F459",
@@ -117,6 +124,8 @@ WHO1013_DEVICE_TYPES: dict[str, str] = {
     # Live BTicino 3488 fw 3.2.5: *#13**15*200##, *#13**27*51#52#56#56## ("3488"),
     # *#1013**1*128*15*1*0## (BRAND 1 = BTicino).
     "128": "3488",
+    # MHCatalogue.db AS_ITEM_SYSTEM.modobj (id_system=26): OWN-DEV-0207 F460.
+    "132": "F460",
     "134": "F461",
 }
 
@@ -744,7 +753,13 @@ class OWNGatewayDiagnosticEvent(OWNEvent):
         self._brand: str | None = None
         self._line: str | None = None
 
-        if self._dimension == 1 and self._dimension_value:
+        # Local gateway DIM 1 identity replies across all 13 Linux gateways plus
+        # bare-metal F455 and MH201 always carry empty WHERE (*#1013**1*...##).
+        # Non-empty WHERE identifies either a remote SCS device (1..4095) or a
+        # Gen 2/3 WHERE="0" fallthrough including libdiag.so s2o_basicDiagnostics
+        # (D2S8E, Firmware Bug 2: *#1013*<W>*1*<b5>*<b6>*<b7>##), which must not
+        # be decoded as local gateway identity.
+        if self._dimension == 1 and self._dimension_value and self._where in (None, ""):
             self._object_model = self._dimension_value[0]
             if len(self._dimension_value) >= 2:
                 self._n_conf = self._dimension_value[1]

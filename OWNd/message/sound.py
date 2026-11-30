@@ -454,8 +454,8 @@ class OWNSoundCommand(OWNCommand):
         ``5101..5115`` the step down; ``5000`` / ``5100`` are the automatic
         seeks of ``seek_up`` / ``seek_down``. ``*16*5001*101##`` is
         ACKed and put on the bus (``$0494018FA1``) by F453, F453AV, F454,
-        H4684, MH200 and MH200N in the firmware oracle
-        (``sound-who16-source``); F450, F459, F460, F461, MH202 and
+        F459, H4684, MH200, MH200N and MH202 in the firmware oracle
+        (``sound-who16-source``); 3488, F450, F460, F461 and
         MyHomeServer1 NACK it.
         """
         target = _require_non_empty_where(where)
@@ -484,8 +484,8 @@ class OWNSoundCommand(OWNCommand):
         an F500N are stored through WHO 22
         :meth:`OWNSoundDiffusionCommand.store_preset` (``*22*33#P*2#S##``).
         The firmware oracle ACKs ``*#16*101*#10*5##`` on F453, F453AV, F454,
-        H4684, MH200 and MH200N (``sound-who16-source``, bus
-        ``$0493018FD4``); F450, F459, F460, F461, MH202 and MyHomeServer1
+        F459, H4684, MH200, MH200N and MH202 (``sound-who16-source``, bus
+        ``$0493018FD4``); 3488, F450, F460, F461 and MyHomeServer1
         NACK it.
         """
         target = _require_non_empty_where(where)
@@ -1118,21 +1118,20 @@ class OWNSoundDiffusionEvent(OWNEvent):
 # ``*22*0#<mmtype>#<area>*WHERE##`` and ``*22*1#<mmtype>#<area>*WHERE##``
 # (WHO 22 PDF 3.1.1 / 3.1.2 for a source target, 3.2.1 for a speaker). The bare
 # form without them, ``*22*1*WHERE##`` / ``*22*0*WHERE##``, is not published and
-# crashes the sound daemon on eight of the twelve emulated gateways of the pinned
-# oracle index (F453, F453AV, F454, F459, F460, F461, MH200N, MyHomeServer1) on
-# every tested target class (source ``2#S``, amplifier ``3#A#P``, area ``4#A``,
+# crashes the sound daemon on nine of the thirteen emulated gateways of the pinned
+# oracle index (3488, F453, F453AV, F454, F459, F460, F461, MH200N, MyHomeServer1)
+# on every tested target class (source ``2#S``, amplifier ``3#A#P``, area ``4#A``,
 # all ``6``); F450, H4684, MH200 and MH202 drop it without crashing, and the
-# published forms go out on the bus on the eight and on MH202 (own-firmware-oracle
-# suite ``sound-who22-bare-power``, pinned in ``tests/golden/firmware_oracle.json``;
-# on the oracle's ``main`` the 3488 HOMETOUCH added since crashes on the same
-# eight frames, nine of thirteen). The send layer refuses the bare form,
+# published forms go out on the bus on the nine and on MH202 (own-firmware-oracle
+# suite ``sound-who22-bare-power``, pinned in ``tests/golden/firmware_oracle.json``).
+# The send layer refuses the bare form,
 # the same pattern as the WHO 4 dimension 22 crash frame; the parser and the
 # builders stay as they are.
 _WHO22_BARE_POWER_FRAME = re.compile(r"^\*22\*[01]\*[^*]+##$", re.ASCII)
 
 
 def is_who22_bare_power_frame(frame: object) -> bool:
-    """True for a WHO 22 WHAT 0 / 1 frame without ``#mmtype#area`` (crashes the sound daemon on 8 of the 12 pinned gateways, 9 of 13 on the oracle's main)."""
+    """True for a WHO 22 WHAT 0 / 1 frame without ``#mmtype#area`` (crashes the sound daemon on 9 of the 13 pinned gateways)."""
     return bool(_WHO22_BARE_POWER_FRAME.match(str(frame)))
 
 
@@ -1158,10 +1157,9 @@ class OWNSoundDiffusionCommand(OWNCommand):
         """Build the bare ``*22*1*WHERE##`` power-on frame (unchanged; never sent).
 
         The frame is not a published WHO 22 form and crashes the sound daemon of
-        eight of the twelve emulated gateways in the pinned oracle index (F453,
-        F453AV, F454, F459, F460, F461, MH200N, MyHomeServer1; the 3488 HOMETOUCH
-        on the oracle's main as well), so every send path refuses it with
-        ``reason="destructive_frame"`` (:func:`is_who22_bare_power_frame`). The
+        nine of the thirteen emulated gateways in the pinned oracle index (3488,
+        F453, F453AV, F454, F459, F460, F461, MH200N, MyHomeServer1), so every send
+        path refuses it with ``reason="destructive_frame"`` (:func:`is_who22_bare_power_frame`). The
         published power-on is :meth:`turn_on_with_source`
         (``*22*1#TYPE#AREA*WHERE##``), or :meth:`route_source` on a matrix.
         """
@@ -1480,8 +1478,9 @@ class OWNSoundDiffusionCommand(OWNCommand):
         """Automatic tuning up: ``*22*5*WHERE##``.
 
         ``*22*5*2#1##`` is ACKed and put on the bus (``$0494018FA0``) by
-        F453, F453AV, F454, F459, F460, F461, MH200N and MyHomeServer1 in
-        the firmware oracle (``sound-who22``); F450, H4684 and MH200 NACK it.
+        3488, F453, F453AV, F454, F459, F460, F461, MH200N and MyHomeServer1 in
+        the firmware oracle (``sound-who22``); MH202 NACKs and puts it on the bus;
+        F450, H4684 and MH200 NACK it silently.
         """
         target = _require_non_empty_where(where)
         message = cls(f"*22*5*{target}##")
@@ -1502,9 +1501,9 @@ class OWNSoundDiffusionCommand(OWNCommand):
 
         Encyclopedia Machine KB ``ownkb:chunk:r000478``-``r000480``,
         ``ownkb:claim:c002729``. ``*22*5#1*2#1##`` is ACKed and put on the
-        bus (``$0494018FA1``) by F453, F453AV, F454, F459, F460, F461,
+        bus (``$0494018FA1``) by 3488, F453, F453AV, F454, F459, F460, F461,
         MH200N and MyHomeServer1 in the firmware oracle (``sound-who22``);
-        F450, H4684 and MH200 NACK it. ``5#0`` would alias the automatic
+        MH202 NACKs and puts it on the bus; F450, H4684 and MH200 NACK it silently. ``5#0`` would alias the automatic
         seek and 16 and above overflow the one-nibble step of bt_multi, so
         both are refused.
         """

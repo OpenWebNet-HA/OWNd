@@ -116,9 +116,9 @@ def _ascii_ints(values: list[str]) -> bool:
 # daemon (bt_termo) on the Linux IP gateways and a live F461 2.0.11 reboots
 # about 3 minutes later (own-firmware-oracle ``thermo-dim22`` suite and
 # ``tools/expected_divergences.yaml`` crash frames; live F461 2.0.11).
-# The published split forms ``3#Z#N`` crashed none of the twelve emulated
-# gateways: ten forward them to the bus as a telegram to zone Z, actuator N;
-# the prefix-less ``Z#N`` forms are ``nack, silent`` on eleven and forwarded
+# The published split forms ``3#Z#N`` crashed none of the thirteen emulated
+# gateways: eleven forward them to the bus as a telegram to zone Z, actuator N;
+# the prefix-less ``Z#N`` forms are ``nack, silent`` on twelve and forwarded
 # by the MH202 only, so they stay refused (``findings/thermo-dim22.md``;
 # emulated firmware, ``harness=full``, not yet replayed on hardware).
 #

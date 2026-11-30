@@ -12,6 +12,7 @@ from OWNd.profiles import (
     DEFAULT_SUPPORTED_WHO,
     WHO_ALARM,
     WHO_AUTOMATION,
+    WHO_AUXILIARY,
     WHO_CEN,
     WHO_CEN_PLUS,
     WHO_DOOR_ENTRY,
@@ -24,18 +25,27 @@ from OWNd.profiles import (
     WHO_SOUND,
     WHO_SOUND_DIFFUSION,
     _PROFILES,
+    Bticino3488Profile,
+    F450Profile,
     F452Profile,
     F452VProfile,
     F453Profile,
     F453AVProfile,
     F454Profile,
     F455Profile,
+    F459Profile,
+    F460Profile,
+    F461Profile,
     GatewayProfile,
+    GenericGatewayProfile,
     H4684Profile,
     H4890Profile,
+    L4686SDKProfile,
     MH200NProfile,
     MH200Profile,
+    MH201Profile,
     MH202Profile,
+    MyHomeServer1Profile,
     canonical_profiles,
     get_gateway_profile,
     parse_firmware_version,
@@ -83,14 +93,36 @@ def test_mh200_keeps_the_mh200n_pacing() -> None:
     assert mh200n.supports_who(WHO_LOCK) is True
 
 
-def test_door_entry_not_advertised_by_default() -> None:
-    """Only the MH200 has a door-entry capture; other profiles must not claim it."""
+def test_door_entry_matches_firmware_bt_vct_routing() -> None:
+    """Door entry WHO 6 / WHO 8 matches binary bt_vct routing across all families."""
     assert WHO_DOOR_ENTRY not in DEFAULT_SUPPORTED_WHO
     assert WHO_LOCK not in DEFAULT_SUPPORTED_WHO
-    for model in ("MH201", "F452", "F454", "MyHomeServer1"):
+    # Gateways with no bt_vct / no door-entry support:
+    for model in ("F450", "F452", "F455", "F460", "F461", "MH201", "MyHomeServer1"):
         profile = get_gateway_profile(model)
         assert not profile.supports_who(WHO_DOOR_ENTRY), model
         assert not profile.supports_who(WHO_LOCK), model
+    # Gen 2 bt_vct (<chi>8</chi>) without HlsNeeded=8: bidirectional WHO 8 only, no WHO 6
+    for model in ("F454", "F459"):
+        profile = get_gateway_profile(model)
+        assert not profile.supports_who(WHO_DOOR_ENTRY), model
+        assert profile.supports_who(WHO_LOCK), model
+        assert WHO_LOCK not in profile.rx_only_who, model
+    # 3488 (Gen 2c bt_vct + cfg/openserver HlsNeeded=8): no WHO 6, WHO 8 RX-only on TCP:20000
+    p3488_vct = get_gateway_profile("3488")
+    assert not p3488_vct.supports_who(WHO_DOOR_ENTRY)
+    assert p3488_vct.supports_who(WHO_LOCK)
+    assert p3488_vct.rx_only_who == (WHO_LOCK,)
+    # Gen 1 bt_vct (<chi>6.7</chi>): WHO 6 TX+RX, WHO 8 RX-only
+    for model in ("H4684", "MH200", "F453", "F453AV", "MH200N", "MH202"):
+        profile = get_gateway_profile(model)
+        assert profile.supports_who(WHO_DOOR_ENTRY), model
+        assert profile.supports_who(WHO_LOCK), model
+        assert WHO_LOCK in profile.rx_only_who, model
+    # Bare-metal L4686SDK: WHO 6 only, no WHO 8
+    sdk = get_gateway_profile("L4686SDK")
+    assert sdk.supports_who(WHO_DOOR_ENTRY) is True
+    assert sdk.supports_who(WHO_LOCK) is False
 
 
 def test_mh200n_audio_enabled_and_verified() -> None:
@@ -210,11 +242,31 @@ def test_mh202_carries_the_burglar_alarm(name: str) -> None:
 
 
 def test_only_supported_families_advertise_the_alarm() -> None:
-    """Only profiles with verified alarm captures claim WHO 5."""
+    """Only profiles with bt_alarm / coso / cosoai (or H4890 capture) claim WHO 5."""
     assert WHO_ALARM == 5
     assert WHO_ALARM not in DEFAULT_SUPPORTED_WHO
+    expected_alarm = {
+        "f453",
+        "f453av",
+        "f454",
+        "f459",
+        "h4684",
+        "h4890",
+        "mh200",
+        "mh200n",
+        "mh202",
+    }
     for key, profile in _PROFILES.items():
-        assert profile.supports_who(WHO_ALARM) is (key in {"h4890", "mh202"})
+        assert profile.supports_who(WHO_ALARM) is (key in expected_alarm), key
+
+
+def test_only_mh20x_families_advertise_who17_scenario() -> None:
+    """Only MH200, MH200N, MH201, and MH202 ship a WHO 17 scenario scheduler."""
+    assert WHO_SCENARIO == 17
+    assert WHO_SCENARIO not in DEFAULT_SUPPORTED_WHO
+    expected_who17 = {"mh200", "mh200n", "mh201", "mh202"}
+    for key, profile in _PROFILES.items():
+        assert profile.supports_who(WHO_SCENARIO) is (key in expected_who17), key
 
 
 def test_canonical_order_covers_registry() -> None:
@@ -235,7 +287,7 @@ def test_sound_system_feature_matches_capabilities() -> None:
 
 
 def test_sound_is_measured_only_where_a_reply_is_captured() -> None:
-    """MH200, MH200N, H4890, F453, F453AV, F454, and H4684 have captured/oracle WHO 16 replies."""
+    """Gateways shipping bt_difson (or L4686SDK/H4890 WHO 16) advertise Sound system (WHO 16)."""
     measured = {
         key
         for key, profile in _PROFILES.items()
@@ -245,24 +297,33 @@ def test_sound_is_measured_only_where_a_reply_is_captured() -> None:
         "f453",
         "f453av",
         "f454",
+        "f459",
         "h4684",
         "h4890",
+        "l4686sdk",
         "mh200",
         "mh200n",
+        "mh202",
     }
     for key in (
         "3488",
         "f452",
         "f452v",
+        "f460",
         "f461",
-        "mh201",
-        "mh202",
         "myhomeserver1",
     ):
         profile = _PROFILES[key]
         assert profile.supports_audio is True
         assert profile.audio_measured is False
         assert "Sound unmeasured" in profile.features_summary
+    for key in ("f450", "f455", "mh201"):
+        profile = _PROFILES[key]
+        assert profile.supports_audio is False
+        assert not profile.supports_who(WHO_SOUND)
+        assert not profile.supports_who(WHO_SOUND_DIFFUSION)
+        assert "Sound system (WHO 16)" not in profile.features_summary
+        assert "Sound unmeasured" not in profile.features_summary
     assert get_gateway_profile("F453AV", "2.1.7").audio_measured is True
 
 
@@ -310,7 +371,7 @@ def test_gateway_profile_summary_properties() -> None:
     assert f454.keepalive_summary == "90 s"
     assert (
         f454.features_summary
-        == "HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16)"
+        == "HMAC-SHA2, Native transitions, Extended frames, Sound system (WHO 16), Burglar alarm (WHO 5)"
     )
 
     f455 = get_gateway_profile("F455")
@@ -319,7 +380,7 @@ def test_gateway_profile_summary_properties() -> None:
     assert f455.keepalive_summary == "OS TCP only"
     assert (
         f455.features_summary
-        == "HMAC-SHA2, Native transitions, Extended frames"
+        == "HMAC-SHA1, Native transitions, Extended frames"
     )
 
     mh200 = get_gateway_profile("MH200")
@@ -328,7 +389,7 @@ def test_gateway_profile_summary_properties() -> None:
     assert mh200.keepalive_summary == "90 s"
     assert (
         mh200.features_summary
-        == "Safe pacing, Legacy password auth, Sound system (WHO 16)"
+        == "Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5)"
     )
 
     mh200n = get_gateway_profile("MH200N")
@@ -337,7 +398,7 @@ def test_gateway_profile_summary_properties() -> None:
     assert mh200n.keepalive_summary == "90 s"
     assert (
         mh200n.features_summary
-        == "Safe pacing, Legacy password auth, Sound system (WHO 16)"
+        == "Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5)"
     )
 
     generic = get_gateway_profile("Unknown")
@@ -424,15 +485,22 @@ def test_f452_and_f452v_profiles() -> None:
 
 
 def test_f453_profile() -> None:
-    """F453 keeps the class default: WHO 25 is documented YES and verified in 010100."""
+    """F453 adds WHO 5 (bt_alarm) and WHO 6/8 (Gen 1b bt_vct) on top of DEFAULT_SUPPORTED_WHO."""
     f453 = get_gateway_profile("F453")
     assert isinstance(f453, F453Profile)
     assert f453.model_name == "F453"
     assert f453.max_command_sessions == 1
     assert f453.command_queue_delay == MH200Profile().command_queue_delay
-    assert f453.supported_who == DEFAULT_SUPPORTED_WHO
+    assert set(f453.supported_who) == {
+        *DEFAULT_SUPPORTED_WHO,
+        WHO_ALARM,
+        WHO_DOOR_ENTRY,
+        WHO_LOCK,
+    }
     assert f453.supports_who(WHO_CEN_PLUS)
     assert f453.supports_who(WHO_ENERGY)
+    assert not f453.supports_who(WHO_SCENARIO)
+    assert f453.rx_only_who == (WHO_LOCK,)
     # Verified by firmware oracle (F453 010100 openserver + bt_difson):
     assert f453.supports_hmac is False
     assert f453.auth_measured is True
@@ -473,7 +541,12 @@ def test_f453av_profile_firmware_discrimination() -> None:
     for new_fw in ["2.1.7", "3.0.14", (2, 1, 7), [2, 1, 7]]:
         profile = get_gateway_profile("F453AV", firmware_version=new_fw)
         assert isinstance(profile, F453AVProfile)
-        assert profile.supported_who == DEFAULT_SUPPORTED_WHO
+        assert set(profile.supported_who) == {
+            *DEFAULT_SUPPORTED_WHO,
+            WHO_ALARM,
+            WHO_DOOR_ENTRY,
+            WHO_LOCK,
+        }
         assert note not in profile.extra_features
 
     # Direct F453AVProfile construction with tuple/list
@@ -587,10 +660,15 @@ def test_owngateway_event_properties() -> None:
     evt_dev = OWNGatewayEvent("*#13**15*200##")
     assert (
         evt_dev.device_type
-        == "F454 / MyHomeServer1 / MH202 / F461 / H4890 / F450 / F459 / F460 / MH201 / 3488"
+        == "F454 / F455 / MyHomeServer1 / MH202 / F461 / H4890 / F450 / F459 / F460 / MH201 / 3488"
     )
     assert evt_dev.device_type_code == "200"
     assert evt_dev.firmware_version is None
+
+    from OWNd.message.gateway import OWNGatewayDiagnosticEvent
+
+    f453_diag = OWNGatewayDiagnosticEvent("*#1013**1*16*0*1*0##")
+    assert f453_diag.device_type == "F453"
 
 
 def test_profile_no_auth_features() -> None:
@@ -627,14 +705,22 @@ def test_h4684_profile(name: str) -> None:
     assert profile.model_name == "H4684"
     assert profile.auth_measured is True
     assert profile.audio_measured is True
-    assert profile.features_summary == "Legacy password auth, Sound system (WHO 16)"
+    assert (
+        profile.features_summary
+        == "Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5)"
+    )
     assert profile.supports_who(WHO_LIGHTING) is True
     assert profile.supports_who(WHO_AUTOMATION) is True
     assert profile.supports_who(WHO_LOAD_CONTROL) is True
     assert profile.supports_who(WHO_HEATING) is True
+    assert profile.supports_who(WHO_ALARM) is True
+    assert profile.supports_who(WHO_DOOR_ENTRY) is True
+    assert profile.supports_who(WHO_LOCK) is True
+    assert profile.supports_who(WHO_AUXILIARY) is True
     assert profile.supports_who(WHO_CEN) is True
     assert profile.supports_who(WHO_SOUND) is True
-    assert profile.supports_who(WHO_ENERGY) is True
+    assert not profile.supports_who(WHO_ENERGY)
+    assert profile.supports_energy_instant_power is False
     assert not profile.supports_who(WHO_SCENARIO)
     assert not profile.supports_who(WHO_SOUND_DIFFUSION)
     assert not profile.supports_who(WHO_CEN_PLUS)
@@ -661,30 +747,36 @@ def test_h4684_profile_firmware_gated_who22() -> None:
 
 
 def test_profile_injection_capability_flags() -> None:
-    """Only the F461 has injection evidence; every other family is unverified."""
-    f461 = get_gateway_profile("F461")
-    assert f461.supports_dimension_response_injection is False
-    assert f461.supports_who4_command_injection is True
-    assert f461.supports_who18_response_injection is True
+    """Verify injection capability flags against live F461 and binary backtraces."""
+    # Gen D bt_termo (#0 write supported) + bt_supervisione (WHO 18 reply-form
+    # parsed as READ request with payload discarded -> False):
+    for model in ("F461", "F460"):
+        p = get_gateway_profile(model)
+        assert p.supports_dimension_response_injection is False
+        assert p.supports_who4_command_injection is True
+        assert p.supports_who18_response_injection is False
 
-    for model in (
-        "F452",
-        "F452V",
-        "F453",
-        "F453AV",
-        "F454",
-        "F455",
-        "F459",
-        "F460",
-        "MH200",
-        "MH200N",
-        "MH201",
-        "MH202",
-        "H4890",
-        "H4684",
-        "MyHomeServer1",
-        "unknown-model",
-    ):
+    for model in ("MyHomeServer1", "3488"):
+        p = get_gateway_profile(model)
+        assert p.supports_dimension_response_injection is None
+        assert p.supports_who4_command_injection is True
+        assert p.supports_who18_response_injection is False
+
+    # Non-Gen-D Linux gateways: WHO 18 reply-form and WHO 4 #0 write both proven False
+    # (bt-termo.md §1/§3.5 & oracle audit-pending.tsv:38 *#4*50*#0*0215## -> nack/silent):
+    for model in ("F450", "F453", "F453AV", "F454", "F459", "MH200", "MH200N", "MH202", "H4684"):
+        p = get_gateway_profile(model)
+        assert p.supports_dimension_response_injection is None
+        assert p.supports_who4_command_injection is False
+        assert p.supports_who18_response_injection is False
+
+    # Bare-metal gateways: WHO 4 #0 write proven absent -> False
+    for model in ("F455", "MH201", "L4686SDK"):
+        p = get_gateway_profile(model)
+        assert p.supports_who4_command_injection is False
+
+    # Unmeasured / generic models stay None
+    for model in ("F452", "F452V", "H4890", "unknown-model"):
         p = get_gateway_profile(model)
         assert p.supports_dimension_response_injection is None
         assert p.supports_who4_command_injection is None
@@ -744,19 +836,22 @@ def test_who16_stays_on_gateways_that_forward_it(model: str) -> None:
         ("F453", False, None, False, False, False),
         ("F453AV", False, None, False, False, False),
         ("MH200N", False, None, False, False, False),
-        # Live F455 1.0.76, catalogued but not emulated in own-firmware-oracle (MyHOME#466
-        # capture, MyHOME#932): *#4*0## ACKed after ~9 s with no frame, *#4*Z*60## NACKed in
-        # 19 ms. Zone status (frames on the event session, ACK after ~9 s) and actuator status
-        # (*#4*Z*20## NACKed, *#4*Z#1*20## answered) are measured and left None for caller
-        # policy; only the interface requests are unmeasured.
-        ("F455", False, None, None, False, None),
-        ("003594", False, None, None, False, None),
+        ("F450", False, None, True, False, False),
+        ("F459", False, None, True, True, False),
+        ("F460", False, True, True, True, False),
+        # Live F455 1.0.76 + bare-metal 1.1.2 disassembly (0x08025c30):
+        # *#4*0##, *#4*Z*60##, and #4#II are all False; zone/actuator status
+        # remain None for caller policy.
+        ("F455", False, None, None, False, False),
+        ("003594", False, None, None, False, False),
         # Single-session / scenario gateways in oracle (zone_status left None for caller policy)
         ("H4684", False, None, False, False, False),
         ("H/L4684", False, None, False, False, False),
         ("MH200", False, None, False, False, False),
-        # Live MH201 sweep (#466: *#4*0## gets no zone reply; not in oracle)
-        ("MH201", False, None, None, None, None),
+        # Live MH201 sweep (#466) + bare-metal 3.6.44 disassembly: no *#4*0##,
+        # no DIM 60 humidity, no #4#II interface routing.
+        ("MH201", False, None, None, False, False),
+        ("L4686SDK", None, None, None, False, False),
         # Unmeasured in WHO 4 oracle / captures
         ("F452", None, None, None, None, None),
         ("F452V", None, None, None, None, None),
@@ -802,3 +897,246 @@ def test_mh200n_reports_instant_power(name: str, expected: bool) -> None:
     profile = get_gateway_profile(name)
     assert profile.supports_who(WHO_ENERGY) is expected
     assert profile.supports_energy_instant_power is expected
+
+
+def test_new_backtrace_profiles_and_aliases() -> None:
+    """Verify F450, F459, F460, L4686SDK profiles, F455/MH201/3488 fixes, and aliases."""
+    f450 = get_gateway_profile("F450")
+    assert isinstance(f450, F450Profile)
+    assert f450.supported_who == (WHO_HEATING,)
+    assert f450.supports_audio is False
+    assert f450.supports_energy_instant_power is False
+    assert f450.supports_hmac is False
+
+    f459 = get_gateway_profile("F459")
+    assert isinstance(f459, F459Profile)
+    assert f459.supports_hmac is True
+    assert f459.audio_measured is True
+    assert f459.supports_native_transitions is True
+    assert f459.supports_extended_frames is True
+    assert f459.supports_who(WHO_ALARM) is True
+    assert f459.supports_who(WHO_LOCK) is True
+    assert f459.supports_who(WHO_SOUND) is True
+    assert f459.supports_who(WHO_SOUND_DIFFUSION) is True
+    assert f459.supports_who(WHO_DOOR_ENTRY) is False
+    assert f459.supports_who(WHO_SCENARIO) is False
+
+    f460 = get_gateway_profile("F460")
+    assert isinstance(f460, F460Profile)
+    assert f460.forces_hmac is True
+    assert f460.remote_blocked_who == (0, 1, 2, 4, 9, 14, 15, 18, 22, 29)
+    assert f460.supports_who(WHO_LOAD_CONTROL) is False
+    assert f460.supports_who(WHO_SOUND) is False
+    assert f460.supports_who(WHO_SCENARIO) is False
+    assert f460.supports_who(WHO_SOUND_DIFFUSION) is True
+    assert "Remote BlockWho on fw 2.0.12" in f460.features_summary
+
+    f455 = get_gateway_profile("F455")
+    assert isinstance(f455, F455Profile)
+    assert f455.hmac_algorithm == "HMAC-SHA1"
+    assert not f455.supports_who(WHO_LOAD_CONTROL)
+    assert not f455.supports_who(WHO_CEN)
+    assert not f455.supports_who(WHO_SCENARIO)
+    assert f455.supports_who(WHO_AUXILIARY) is True
+    assert f455.emits_cover_pre_move_stop is True
+
+    mh201 = get_gateway_profile("MH201")
+    assert isinstance(mh201, MH201Profile)
+    assert mh201.supports_audio is False
+    assert mh201.supports_native_transitions is True
+    assert mh201.emits_cover_pre_move_stop is False
+    assert mh201.rx_only_who == (WHO_CEN,)
+    assert not mh201.supports_who(WHO_LOAD_CONTROL)
+    assert not mh201.supports_who(WHO_SOUND)
+    assert not mh201.supports_who(WHO_SOUND_DIFFUSION)
+    assert mh201.supports_who(WHO_SCENARIO) is True
+
+    mh202 = get_gateway_profile("MH202")
+    assert isinstance(mh202, MH202Profile)
+    assert mh202.supports_native_transitions is True
+    assert mh202.audio_measured is True
+    assert mh202.emits_cover_pre_move_stop is False
+    assert mh202.supports_who(WHO_SCENARIO) is True
+
+    p3488 = get_gateway_profile("3488")
+    assert isinstance(p3488, Bticino3488Profile)
+    assert p3488.supports_native_transitions is True
+    assert p3488.supports_extended_frames is True
+    assert p3488.forces_hmac is True
+    assert p3488.emits_cover_pre_move_stop is True
+    assert p3488.supports_who(WHO_LOCK) is True
+    assert p3488.rx_only_who == (WHO_LOCK,)
+    assert p3488.supports_who(WHO_AUXILIARY) is True
+
+    l4686 = get_gateway_profile("L4686SDK")
+    assert isinstance(l4686, L4686SDKProfile)
+    assert l4686.default_port == 0
+    assert l4686.requires_password is False
+    assert l4686.supports_audio is True
+    assert l4686.audio_measured is True
+    assert l4686.emits_cover_pre_move_stop is False
+    assert l4686.supports_who4_command_injection is False
+    assert l4686.supports_who(WHO_LIGHTING) is True
+    assert l4686.supports_who(WHO_HEATING) is True
+    assert l4686.supports_who(WHO_SOUND) is True
+    assert not l4686.supports_who(WHO_SOUND_DIFFUSION)
+    assert "Serial" in l4686.features_summary or "USB" in l4686.features_summary
+
+    h4684 = get_gateway_profile("H4684")
+    assert isinstance(h4684, H4684Profile)
+    assert h4684.rx_only_who == (WHO_LOCK, WHO_AUXILIARY)
+    assert h4684.supports_who4_command_injection is False
+
+    for non_gen_d in ("F450", "F453", "F453AV", "F454", "F459", "MH200", "MH200N", "MH202", "H4684"):
+        assert get_gateway_profile(non_gen_d).supports_who4_command_injection is False, non_gen_d
+
+    for alias, expected_cls in (
+        ("067292", H4890Profile),
+        ("67292", H4890Profile),
+        ("573958", H4890Profile),
+        ("078479", H4890Profile),
+        ("78479", H4890Profile),
+        ("HW4890", H4890Profile),
+        ("HOMETOUCH", Bticino3488Profile),
+        ("SMARTDES", Bticino3488Profile),
+        ("LGRF452", F452Profile),
+        ("LGRMH200", MH200Profile),
+        ("H4684_IP", H4684Profile),
+        ("4686SDK", L4686SDKProfile),
+        ("L4686USB", L4686SDKProfile),
+        ("N4686SDK", L4686SDKProfile),
+        ("NT4686SDK", L4686SDKProfile),
+        ("3559", L4686SDKProfile),
+        ("03559", L4686SDKProfile),
+        ("003559", L4686SDKProfile),
+        ("088230", L4686SDKProfile),
+        ("0 882 30", L4686SDKProfile),
+        ("003597", F450Profile),
+        ("03597", F450Profile),
+        ("0 035 97", F450Profile),
+    ):
+        assert isinstance(get_gateway_profile(alias), expected_cls), alias
+
+
+def test_supports_who_tx_and_rx_semantics() -> None:
+    """Verify directional TX/RX and remote BlockWho helpers across affected profiles."""
+    # F460: local (127.0.0.1) allows shipped WHOs; remote TCP blocks remote_blocked_who on both TX & RX.
+    f460 = get_gateway_profile("F460")
+    assert f460.supports_who(WHO_LIGHTING) is True
+    assert f460.supports_who_tx(WHO_LIGHTING) is True
+    assert f460.supports_who_rx(WHO_LIGHTING) is True
+    assert f460.supports_who_tx(WHO_LIGHTING, remote=True) is False
+    assert f460.supports_who_rx(WHO_LIGHTING, remote=True) is False
+    assert f460.supports_who_tx(WHO_CEN_PLUS, remote=True) is True
+    assert f460.supports_who_rx(WHO_CEN_PLUS, remote=True) is True
+    assert f460.supports_who_tx(WHO_SOUND, remote=False) is False
+    assert f460.supports_who_rx(WHO_SOUND, remote=False) is False
+
+    # 3488: WHO 8 is RX-only (HlsNeeded=8 rejects *8*...## TX); WHO 1 is TX+RX.
+    p3488 = get_gateway_profile("3488")
+    assert p3488.supports_who(WHO_LOCK) is True
+    assert p3488.supports_who_rx(WHO_LOCK) is True
+    assert p3488.supports_who_rx(WHO_LOCK, remote=True) is True
+    assert p3488.supports_who_tx(WHO_LOCK) is False
+    assert p3488.supports_who_tx(WHO_LOCK, remote=True) is False
+    assert p3488.supports_who_tx(WHO_LIGHTING, remote=True) is True
+
+    # MH201: WHO 15 is RX-only (bare-metal only receives CEN).
+    mh201 = get_gateway_profile("MH201")
+    assert mh201.supports_who_rx(WHO_CEN) is True
+    assert mh201.supports_who_tx(WHO_CEN) is False
+    assert mh201.supports_who_tx(WHO_LIGHTING) is True
+
+    # H4684: WHO 8 and WHO 9 are both RX-only.
+    h4684 = get_gateway_profile("H4684")
+    assert h4684.supports_who_rx(WHO_LOCK) is True
+    assert h4684.supports_who_tx(WHO_LOCK) is False
+    assert h4684.supports_who_rx(WHO_AUXILIARY) is True
+    assert h4684.supports_who_tx(WHO_AUXILIARY) is False
+
+    # F454 and F459: WHO 8 is both RX and TX (only gateways without HlsNeeded=8 blocking *8*).
+    for model in ("F454", "F459"):
+        prof = get_gateway_profile(model)
+        assert prof.supports_who_rx(WHO_LOCK) is True
+        assert prof.supports_who_tx(WHO_LOCK) is True
+
+
+def test_serial_baudrate_keepalive_hmac_and_who22_features_summary() -> None:
+    """Verify serial baudrate/keepalive, HMAC algorithm defaulting, and WHO-22 summary label."""
+    l4686 = get_gateway_profile("L4686SDK")
+    assert l4686.default_port == 0
+    assert l4686.default_baudrate == 115200
+    assert l4686.keepalive_summary == "N/A (serial)"
+    assert l4686.hmac_algorithm is None
+
+    f461 = get_gateway_profile("F461")
+    assert f461.default_port == 20000
+    assert f461.default_baudrate is None
+    assert f461.hmac_algorithm == "HMAC-SHA2"
+
+    f455 = get_gateway_profile("F455")
+    assert f455.hmac_algorithm == "HMAC-SHA1"
+
+    f454 = get_gateway_profile("F454")
+    assert f454.supports_hmac is True
+    assert f454.hmac_algorithm == "HMAC-SHA2"
+
+    f453 = get_gateway_profile("F453")
+    assert f453.supports_hmac is False
+    assert f453.hmac_algorithm is None
+
+    # A measured WHO-22-only profile must say "Sound diffusion (WHO 22)", never "(WHO 16)".
+    who22_only = GatewayProfile(
+        model_name="TestWHO22Only",
+        supported_who=(WHO_LIGHTING, WHO_SOUND_DIFFUSION),
+        supports_audio=True,
+        audio_measured=True,
+    )
+    assert "Sound diffusion (WHO 22)" in who22_only.features_summary
+    assert "Sound system (WHO 16)" not in who22_only.features_summary
+    assert who22_only.hmac_algorithm is None
+
+    # F461 / MHS1 / F460 / 3488 are WHO-22-only (no WHO 16), audio_measured=False
+    assert "Sound system (WHO 16)" not in f461.features_summary
+
+
+@pytest.mark.parametrize(
+    "non_model",
+    [
+        "06:72:92",
+        "67.292",
+        "06:72:59",
+        "67.259",
+        "34.88",
+        "34:88",
+        "00:35:98",
+        "00.35.98",
+        "00:35:94",
+        "03.565",
+        "35:59",
+        "48.90",
+        "f4:54",
+        "f4.61",
+        "::f461",
+        "[fe80::67292]",
+        "192.168.34.88",
+        # Hyphen / slash / underscore / non-SKU space delimited numeric strings
+        "06-72-92",
+        "00-35-98",
+        "00-35-97",
+        "34-88",
+        "35-59",
+        "35/59",
+        "35_59",
+        "35 59",
+        "06 72 92",
+        "08 82 30",
+        # Non-ASCII Unicode digits (Arabic-Indic 3488)
+        "\u0663\u0664\u0668\u0668",
+    ],
+)
+def test_colon_and_dot_delimited_fragments_stay_generic(non_model: str) -> None:
+    """MAC/IP/date/version/delimited numeric fragments must never collapse into aliases."""
+    profile = get_gateway_profile(non_model)
+    assert isinstance(profile, GenericGatewayProfile), f"{non_model!r} resolved to {type(profile).__name__}"
+    assert profile.model_name == non_model
