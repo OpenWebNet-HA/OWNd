@@ -113,7 +113,7 @@ class GatewayProfile:
     supports_heating_actuator_status: bool | None = None
     supports_heating_humidity_request: bool | None = None
     supports_interface_zone_requests: bool | None = None
-    supported_who: tuple[int, ...] | frozenset[int] = DEFAULT_SUPPORTED_WHO
+    supported_who: tuple[int, ...] = DEFAULT_SUPPORTED_WHO
     extra_features: tuple[str, ...] = ()
     firmware_version: str | None = field(default=None, kw_only=True)
     # Authentication label shown when supports_hmac is True ("HMAC-SHA2" for
@@ -1177,9 +1177,10 @@ class Legrand3578Profile(GatewayProfile):
             model_name="3578",
             default_port=0,
             requires_password=False,
+            recommended_transition_mode="hardware",
             supports_energy_instant_power=False,
             supports_audio=False,
-            supported_who=frozenset({WHO_LIGHTING, WHO_AUTOMATION, WHO_GATEWAY}),
+            supported_who=(WHO_LIGHTING, WHO_AUTOMATION, WHO_GATEWAY),
             extra_features=("USB/Serial 19200 8N1", "ZigBee #9 addressing"),
             transport_type="serial",
             address_family="zigbee",

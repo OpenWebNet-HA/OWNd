@@ -577,7 +577,7 @@ async def test_serial_transport_dim66_dim73_and_pending_matching():
         if tx == "*#13**66#2##":
             return ["*#13*702053502#9*66#2*512##", "*#*1##"]
         if tx == "*#13**66*3##":
-            return ["*#13**66*0##", "*#*1##"]
+            return ["*#13*702053500#9*66#3*0##", "*#*1##"]
         if tx == "*#13*702053500#9*66##":
             return [
                 "*#13*99999901#9*66*0*256##",  # different node -> listener
@@ -585,7 +585,7 @@ async def test_serial_transport_dim66_dim73_and_pending_matching():
                 "*#*1##",
             ]
         if tx == "*#13**66##":
-            return ["*#13**66*0##", "*#*1##"]
+            return ["*#13**66*0*256##", "*#*1##"]
         if tx == "*#13**73#1##":
             return [
                 "*#13**73#2*99##",  # wrong index -> listener
@@ -929,7 +929,7 @@ async def test_serial_transport_dim66_coalescing_offline_nack_and_orphan_ack_gua
             await asyncio.sleep(0.01)
             # Late unit 03 from index 1 arrives while *1*1*700030001#9## is waiting for ACK
             pair.push_rx(b"*#13*700020003#9*66*1*256##")
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0.001)
             pair.push_rx(b"*#*1##")  # orphan ACK -> must be absorbed!
             await asyncio.sleep(0.02)
             # Verify send_task is STILL waiting, then send real ACK
@@ -995,9 +995,13 @@ async def test_serial_transport_dim66_coalescing_offline_nack_and_orphan_ack_gua
         ]
         assert tap_events and getattr(tap_events[-1], "is_status_reply", True) is False
 
-        # 5. Expired orphan-ACK guard (>50ms) does not absorb a subsequent real ACK
+        # 5. Expired orphan-ACK guard (>15ms) clears deadline on stray signaling & does not absorb real ACK
         pair.push_rx(b"*#13*700020004#9*66*1*256##")
-        await asyncio.sleep(0.07)  # > LATE_DIM66_ACK_GUARD (0.05s), no trailing ACK arrived
+        await asyncio.sleep(0.03)  # > LATE_DIM66_ACK_GUARD (0.015s)
+        pair.push_rx(b"*#*1##")  # hits expired orphan_deadline else branch
+        await asyncio.sleep(0.005)
+        pair.push_rx(b"*#13*700020004#9*66*1*256##")
+        await asyncio.sleep(0.03)
         async def _ack_after_delay() -> None:
             await asyncio.sleep(0.01)
             pair.push_rx(b"*#*1##")
@@ -1622,8 +1626,451 @@ async def test_serial_corrupted_prefix_resync_and_who13_preservation(caplog):
         await asyncio.sleep(0.02)
         assert len(received) == 1
         assert getattr(received[0], "is_zigbee_join", False) is True
+
+        # Corrupted dimension writes (*#x*...*#<DIM>*...##) must NOT fabricate *#<DIM>*...##
+        for bad_write in (
+            b"*#x*32818401#9*#1*150*0##",
+            b"*#x*32818401#*#1*150*0##",
+            b"*#x*12*#1234##",
+        ):
+            received.clear()
+            pair.push_rx(bad_write)
+            await asyncio.sleep(0.02)
+            assert len(received) == 1
+            assert isinstance(received[0], str)
+            assert received[0].startswith("*#x*")
+
+        # Valid resync after missing second '#' on SCS frame & empty-WHERE WHO 13 dimension reply
+        received.clear()
+        pair.push_rx(b"*1*1*12#*1*0*12##")
+        pair.push_rx(b"*1*1*789309801#9*#13**67*3##")
+        await asyncio.sleep(0.02)
+        assert len(received) == 2
+        assert str(received[0]) == "*1*0*12##"
+        assert getattr(received[1], "network_product_count", None) == 3
     finally:
         transport._stopping = True
         reader_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await reader_task
+
+
+@pytest.mark.asyncio
+async def test_serial_reconnect_storm_handshake_link_drop_and_disconnect_races():
+    """Verify Critical #1 reconnect storm fix, High #3 mid-handshake drop, and High #4 connect/disconnect races."""
+    from OWNd.exceptions import OWNConnectionError
+
+    # 1. Critical #1: Reconnect attempt failing step 1 (*13*60*##) once then succeeding must NOT spawn duplicate _reconnect_loop!
+    pair_ok1 = _FakeAsyncSerialPair(
+        lambda tx: ["*#13**16*1*2*4##", "*#*1##"]
+        if tx == "*#13**16##"
+        else (["*#13**12*0*3*80*0*0*1*2*3##", "*#*1##"] if tx == "*#13**12##" else ["*#*1##"])
+    )
+    pair_booting = _FakeAsyncSerialPair(lambda _tx: ["*#*0##"])
+    pair_ok2 = _FakeAsyncSerialPair(
+        lambda tx: ["*#13**16*1*2*4##", "*#*1##"]
+        if tx == "*#13**16##"
+        else (["*#13**12*0*3*80*0*0*1*2*3##", "*#*1##"] if tx == "*#13**12##" else ["*#*1##"])
+    )
+    states: list[bool] = []
+    t_storm = AsyncSerialTransport(
+        "/dev/ttyUSB0",
+        gateway=Legrand3578Profile(),
+        reconnect=True,
+        on_state_change=states.append,
+    )
+    orig_reconnect_loop = t_storm._reconnect_loop
+    reconnect_spawns = 0
+
+    async def counted_reconnect_loop() -> None:
+        nonlocal reconnect_spawns
+        reconnect_spawns += 1
+        await orig_reconnect_loop()
+
+    t_storm._reconnect_loop = counted_reconnect_loop  # type: ignore[method-assign]
+    with (
+        patch(
+            "OWNd.transport.serial.open_serial_connection",
+            new=AsyncMock(
+                side_effect=[(pair_ok1, pair_ok1), (pair_booting, pair_booting), (pair_ok2, pair_ok2)]
+            ),
+        ),
+        patch("OWNd.transport.serial.RECONNECT_BACKOFF_STEPS", (0.005,)),
+    ):
+        assert await t_storm.connect() is True
+        assert t_storm.is_connected is True
+        pair_ok1.push_rx(b"")  # USB unplug EOF -> spawns _reconnect_loop #1
+        for _ in range(80):
+            if states == [True, False, True]:
+                break
+            await asyncio.sleep(0.005)
+        assert states == [True, False, True]
+        assert reconnect_spawns == 1
+        assert t_storm.is_connected is True
+        await t_storm.disconnect()
+        assert t_storm.is_connected is False
+
+    # 2. High #3: Link drop during step 1, step 2, step 3, and step 4 + NACK on steps 2-4
+    for drop_on_tx in ("*13*60*##", "*#13**16##", "*13*66*##", "*#13**12##"):
+        pair_drop: _FakeAsyncSerialPair | None = None
+
+        def respond_drop(tx: str, target_tx: str = drop_on_tx) -> list[str]:
+            assert pair_drop is not None
+            if tx == target_tx:
+                pair_drop.push_rx(b"")  # EOF mid-handshake!
+                return []
+            return ["*#*1##"]
+
+        pair_drop = _FakeAsyncSerialPair(respond_drop)
+        t_drop = AsyncSerialTransport("/dev/ttyUSB0", reconnect=False)
+        with patch(
+            "OWNd.transport.serial.open_serial_connection",
+            new=AsyncMock(return_value=(pair_drop, pair_drop)),
+        ):
+            with pytest.raises(OWNConnectionError) as exc_drop:
+                await t_drop.connect(raise_on_error=True)
+            assert exc_drop.value.reason == "connection_lost"
+        assert t_drop.is_connected is False
+        assert t_drop._writer is None
+        assert t_drop._reconnect_task is None
+
+    for nack_on_tx in ("*#13**16##", "*13*66*##", "*#13**12##"):
+        pair_nack = _FakeAsyncSerialPair(
+            lambda tx, target_tx=nack_on_tx: ["*#*0##"] if tx == target_tx else ["*#*1##"]
+        )
+        t_hs_nack = AsyncSerialTransport("/dev/ttyUSB0", reconnect=False)
+        with patch(
+            "OWNd.transport.serial.open_serial_connection",
+            new=AsyncMock(return_value=(pair_nack, pair_nack)),
+        ):
+            assert await t_hs_nack.connect() is False
+            assert isinstance(t_hs_nack.last_error, OWNNackError)
+            assert t_hs_nack.is_connected is False
+
+    # 3. High #4: disconnect() racing with open_serial_connection() and _run_handshake(), plus concurrent connect()
+    open_gate = asyncio.Event()
+    entered_open = asyncio.Event()
+    pair_race = _FakeAsyncSerialPair(lambda _tx: ["*#*1##"])
+
+    async def gated_open(**_kwargs):
+        entered_open.set()
+        await open_gate.wait()
+        return pair_race, pair_race
+
+    t_race_open = AsyncSerialTransport("/dev/ttyUSB0", handshake=False)
+    with patch("OWNd.transport.serial.open_serial_connection", side_effect=gated_open):
+        c_task = asyncio.create_task(t_race_open.connect())
+        await entered_open.wait()
+        await t_race_open.disconnect()
+        open_gate.set()
+        assert await c_task is False
+        assert t_race_open.is_connected is False
+        assert pair_race.closed is True
+        assert isinstance(t_race_open.last_error, OWNConnectionError)
+        assert t_race_open.last_error.reason == "connection_closed"
+
+    # Same open race with raise_on_error=True
+    open_gate2 = asyncio.Event()
+    entered_open2 = asyncio.Event()
+    pair_race2 = _FakeAsyncSerialPair(lambda _tx: ["*#*1##"])
+
+    async def gated_open2(**_kwargs):
+        entered_open2.set()
+        await open_gate2.wait()
+        return pair_race2, pair_race2
+
+    t_race_open2 = AsyncSerialTransport("/dev/ttyUSB0", handshake=False)
+    with patch("OWNd.transport.serial.open_serial_connection", side_effect=gated_open2):
+        c_task2 = asyncio.create_task(t_race_open2.connect(raise_on_error=True))
+        await entered_open2.wait()
+        await t_race_open2.disconnect()
+        open_gate2.set()
+        with pytest.raises(OWNConnectionError) as exc_closed:
+            await c_task2
+        assert exc_closed.value.reason == "connection_closed"
+        assert t_race_open2.is_connected is False
+
+    # disconnect() racing after _run_handshake() / handshake=False writer drop before _set_connected(True)
+    pair_hs_race = _FakeAsyncSerialPair(lambda _tx: ["*#*1##"])
+    t_race_hs = AsyncSerialTransport("/dev/ttyUSB0", handshake=True)
+
+    async def stop_during_handshake() -> bool:
+        t_race_hs._stopping = True
+        t_race_hs._last_error = None
+        return True
+
+    with (
+        patch(
+            "OWNd.transport.serial.open_serial_connection",
+            new=AsyncMock(return_value=(pair_hs_race, pair_hs_race)),
+        ),
+        patch.object(t_race_hs, "_run_handshake", side_effect=stop_during_handshake),
+    ):
+        assert await t_race_hs.connect(raise_on_error=False) is False
+        assert t_race_hs.is_connected is False
+        with pytest.raises(OWNConnectionError):
+            await t_race_hs.connect(raise_on_error=True)
+
+    # Concurrent connect() serialization: second connect() reuses first connection cleanly
+    pair_conc = _FakeAsyncSerialPair(lambda _tx: ["*#*1##"])
+    t_conc = AsyncSerialTransport("/dev/ttyUSB0", handshake=True, reconnect=False)
+    open_mock = AsyncMock(return_value=(pair_conc, pair_conc))
+    with patch("OWNd.transport.serial.open_serial_connection", new=open_mock):
+        r1, r2 = await asyncio.gather(t_conc.connect(), t_conc.connect())
+        assert r1 is True and r2 is True
+        assert open_mock.await_count == 1
+        await t_conc.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_serial_busy_status_quirk_demux_redaction_and_tcp_timeout(caplog):
+    """Verify High #5, High #10, Medium #1-3, #8-9, and Low #1-2 fixes."""
+    import importlib
+    import logging
+    import OWNd.transport as transport_pkg
+    from OWNd.exceptions import OWNConnectionError
+    from OWNd.profiles import F454Profile
+    from OWNd.transport.serial import _initial_firmware, _serial_exception_type
+
+    # 1. Low #1: transport.__getattr__ lazy AsyncSerialTransport + unknown AttributeError + _serial_exception_type without serialx
+    assert transport_pkg.__getattr__("AsyncSerialTransport") is AsyncSerialTransport
+    with pytest.raises(AttributeError, match="has no attribute"):
+        transport_pkg.__getattr__("DoesNotExist")
+    with patch.dict(sys.modules, {"serialx": None}):
+        assert _serial_exception_type() is OSError
+        importlib.reload(transport_pkg)
+        assert transport_pkg.AsyncTcpTransport is AsyncTcpTransport
+    importlib.reload(transport_pkg)
+
+    # 2. Medium #8 & #9: handshake=False firmware init & BlockingIOError / EAGAIN / EWOULDBLOCK -> port_busy
+    t_fw = AsyncSerialTransport(
+        "/dev/ttyUSB0", gateway=Legrand3578Profile("1.2.0"), handshake=False
+    )
+    assert t_fw.firmware_version == "1.2.0"
+    assert t_fw.firmware_version_tuple == (1, 2, 0)
+    gw_fw = OWNGateway({"address": "/dev/ttyUSB0", "modelName": "3578", "modelNumber": "1.2.3"})
+    assert _initial_firmware(gw_fw) == ("1.2.3", (1, 2, 3))
+    assert _initial_firmware(Legrand3578Profile("1.2")) == ("1.2", None)
+
+    for busy_exc in (
+        BlockingIOError(errno.EAGAIN, "flock busy"),
+        OSError(errno.EWOULDBLOCK, "would block"),
+    ):
+        assert t_fw._classify_open_error(busy_exc).reason == "port_busy"
+    chained = SerialException("lock error")
+    chained.__cause__ = BlockingIOError("locked")
+    assert t_fw._classify_open_error(chained).reason == "port_busy"
+
+    # 3. High #5, Medium #1, #2, #3, Low #2 on live serial demux
+    received: list[OWNMessage | str] = []
+    t_ser = AsyncSerialTransport(
+        "/dev/ttyUSB0",
+        gateway=Legrand3578Profile("1.2.0"),
+        handshake=False,
+        reconnect=False,
+    )
+    t_ser.register_listener(received.append)
+    pair = _FakeAsyncSerialPair(lambda _tx: [])
+    t_ser._reader = pair  # type: ignore[assignment]
+    t_ser._writer = pair  # type: ignore[assignment]
+    t_ser._connected = True
+    reader_task = asyncio.create_task(t_ser._read_loop())
+    try:
+        # High #5: BUSY (*#*6##) + unsolicited *1*1*<W>#9## before *#*0## on fw <= 1.2.3
+        async def _feed_busy_plus_tap() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#*6##")
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*1*1*702053501#9##")  # physical tap before *#*0##
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#*0##")
+
+        busy_feeder = asyncio.create_task(_feed_busy_plus_tap())
+        with pytest.raises(OWNNackError) as busy_exc_info:
+            await t_ser.send("*#1*702053501#9##", is_status_request=True, raise_on_error=True)
+        await busy_feeder
+        assert busy_exc_info.value.busy is True
+        assert len(received) == 1
+        assert getattr(received[0], "is_status_reply", True) is False
+
+        # Subsequent command is NOT poisoned by a leaked *#*0##!
+        async def _ack_next() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#*1##")
+
+        ack_t = asyncio.create_task(_ack_next())
+        assert await t_ser.send("*1*0*702053501#9##") is True
+        await ack_t
+
+        # Medium #3: Uncollected DIM 66 whose ACK was lost before new send() starts does NOT swallow new send()'s ACK;
+        # AND *#2*<W>#9## on fw <= 1.2.3 emitting trailing *#*1## consumes that *#*1## cleanly!
+        pair.push_rx(b"*#13*700020004#9*66*1*256##")
+        await asyncio.sleep(0.002)  # orphan guard was armed right before new send()
+
+        async def _ack_17ms() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#*1##")
+
+        ack17 = asyncio.create_task(_ack_17ms())
+        assert await t_ser.send("*1*1*702053501#9##") is True
+        await ack17
+
+        async def _status_with_trailing_ack() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*2*1*702053501#9##*#*1##")
+
+        st_ack = asyncio.create_task(_status_with_trailing_ack())
+        assert await t_ser.send("*#2*702053501#9##", is_status_request=True) is True
+        await st_ack
+        # Stale status reply window callback is a safe no-op
+        stale_st_fut: asyncio.Future[list[OWNMessage | str] | bool | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        t_ser._finish_status_reply_window(stale_st_fut)
+        assert not stale_st_fut.done()
+
+        # Medium #1: Contextless OWNMessage *#13*<ADDR>00#9*66## matches unit replies
+        ctxless_req = OWNMessage.parse("*#13*47485500#9*66##")
+        assert ctxless_req is not None and ctxless_req.zigbee_device_id is None
+
+        async def _feed_unit_dim66() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#13*47485501#9*66*0*256##*#*1##")
+
+        u_feeder = asyncio.create_task(_feed_unit_dim66())
+        u_res = await t_ser.send(ctxless_req, is_status_request=True)
+        await u_feeder
+        assert isinstance(u_res, list) and len(u_res) == 1
+
+        # Medium #2: Unsolicited shutter DIM 10 during *#2*<W>#9## status request goes to listeners!
+        received.clear()
+
+        async def _feed_dim10_then_status() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*#2*32818401#9*10*10*100*000*0##")
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*2*0*32818401#9##*#*1##")
+
+        d10_feeder = asyncio.create_task(_feed_dim10_then_status())
+        st_res = await t_ser.send("*#2*32818401#9##", is_status_request=True)
+        await d10_feeder
+        assert st_res is True  # DIM 10 was NOT swallowed into _pending_frames!
+        assert any(getattr(m, "dimension", None) == 10 for m in received)
+        # Whereas WHO 4 status request (*#4*1##) still collects WHO 4 dimension replies
+        assert (
+            t_ser._matches_pending_request(
+                OWNMessage.parse("*#4*1##"), OWNMessage.parse("*#4*1*0*0215##")
+            )
+            is True
+        )
+
+        # Low #2: Leading-zero WHO 2 WHAT (*2*01*...) swap on ZigBee fw <= 1.2.0, skipped on SCS gateway
+        pair.written.clear()
+
+        async def _ack_leading_zero() -> None:
+            await asyncio.sleep(0.005)
+            pair.push_rx(b"*2*02*702053501#9##*#*1##")
+
+        lz_task = asyncio.create_task(_ack_leading_zero())
+        assert await t_ser.send("*2*01*702053501#9##") is True
+        await lz_task
+        assert b"*2*2*702053501#9##" in pair.written
+        assert str(received[-1]) == "*2*1*702053501#9##"
+
+        t_scs_ser = AsyncSerialTransport("/dev/ttyUSB9", gateway=F454Profile(), handshake=False)
+        t_scs_ser._firmware_tuple = (1, 2, 0)
+        scs_w2 = OWNMessage.parse("*2*1*31##")
+        assert scs_w2 is not None
+        assert t_scs_ser._apply_tx_quirks("*2*1*31##", scs_w2) == "*2*1*31##"
+        assert str(t_scs_ser._apply_rx_quirks("*2*1*31##", scs_w2)) == "*2*1*31##"
+
+        # Low #2: DIM 73 *-delimited index matching
+        req_73_star = OWNMessage.parse("*#13**73*1##")
+        assert (
+            t_ser._matches_pending_request(
+                req_73_star, OWNMessage.parse("*#13**73*1*42##")
+            )
+            is True
+        )
+        assert (
+            t_ser._matches_pending_request(
+                req_73_star, OWNMessage.parse("*#13**73*2*99##")
+            )
+            is False
+        )
+        assert (
+            t_ser._matches_pending_request(
+                req_73_star, OWNMessage.parse("*#13**73*42##")
+            )
+            is False
+        )
+
+        # Low #2: Redacted sensitive DIM 12 text in send() error/timeout logs & exception attributes
+        with caplog.at_level(logging.WARNING, logger="OWNd.transport.serial"):
+            assert await t_ser.send("*#13**12*0*3*80*11*22*33*44*55*bad##") is None
+            assert isinstance(t_ser.last_error, OWNProtocolError)
+            assert "11*22*33" not in str(t_ser.last_error)
+            assert "*#13**12*REDACTED" in str(t_ser.last_error)
+            assert "11*22*33" not in caplog.text
+
+            caplog.clear()
+            assert await t_ser.send("*#13**12*0*3*80*11*22*33*44*55##", timeout=0.01) is None
+            assert isinstance(t_ser.last_error, OWNTimeoutError)
+            assert "11*22*33" not in str(t_ser.last_error)
+            assert "11*22*33" not in caplog.text
+    finally:
+        t_ser._stopping = True
+        reader_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader_task
+
+    # 4. High #10: AsyncTcpTransport & OWNCommandSession timeout > COMMAND_TIMEOUT + last_error recording
+    from OWNd.connection import OWNCommandSession
+
+    gw_tcp = OWNGateway({"address": "127.0.0.1", "port": 20000})
+    tcp_t = AsyncTcpTransport(gateway=gw_tcp)
+    # Event session last_error fallback when command session has no error
+    mock_ev = MagicMock(last_error=OWNConnectionError("ev err", reason="cannot_connect"))
+    mock_cmd_none = MagicMock(last_error=None)
+    tcp_t._event_session = mock_ev
+    tcp_t._command_session = mock_cmd_none
+    assert tcp_t.last_error is mock_ev.last_error
+    mock_cmd_err = MagicMock(last_error=OWNNackError("cmd nack"))
+    tcp_t._command_session = mock_cmd_err
+    assert tcp_t.last_error is mock_cmd_err.last_error
+
+    # Real OWNCommandSession respecting timeout > COMMAND_TIMEOUT (0.2s > patched 0.02s)
+    cmd_sess = OWNCommandSession(gateway=gw_tcp)
+    cmd_sess._connected = True
+    cmd_reader = asyncio.StreamReader()
+    cmd_writer = MagicMock()
+    cmd_writer.write = MagicMock()
+    cmd_writer.drain = AsyncMock()
+    cmd_writer.close = MagicMock()
+    cmd_writer.wait_closed = AsyncMock()
+    cmd_sess._stream_reader = cmd_reader
+    cmd_sess._stream_writer = cmd_writer
+    tcp_t._command_session = cmd_sess
+    tcp_t._event_session = MagicMock(last_error=None, is_connected=True)
+
+    async def _delayed_tcp_ack() -> None:
+        await asyncio.sleep(0.05)
+        cmd_reader.feed_data(b"*#*1##")
+
+    with patch("OWNd.connection.command_session.COMMAND_TIMEOUT", 0.02):
+        ack_Delayed = asyncio.create_task(_delayed_tcp_ack())
+        assert await tcp_t.send("*1*1*12##", timeout=0.25) is True
+        await ack_Delayed
+        assert tcp_t.last_error is None
+
+        # Timeout records OWNTimeoutError on last_error even with raise_on_error=False
+        assert await tcp_t.send("*1*1*12##", timeout=0.01, raise_on_error=False) is None
+        assert isinstance(tcp_t.last_error, OWNTimeoutError)
+        assert tcp_t.last_error.reason == "command_timeout"
+
+    # OWNCommandSession.send(..., timeout=...) expiring while waiting on _send_lock
+    async with cmd_sess._send_lock:
+        assert await cmd_sess.send("*1*1*12##", timeout=0.01, raise_on_error=False) is None
+        assert isinstance(cmd_sess.last_error, OWNTimeoutError)
+        with pytest.raises(OWNTimeoutError):
+            await cmd_sess.send("*1*1*12##", timeout=0.01, raise_on_error=True)

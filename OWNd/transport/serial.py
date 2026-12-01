@@ -8,9 +8,8 @@ import contextlib
 import errno
 import logging
 import re
+import sys
 from typing import Any, Literal
-
-from serialx import SerialException, open_serial_connection
 
 from ..connection import COMMAND_RESPONSE_MAX_FRAMES, COMMAND_TIMEOUT
 from ..connection.command_session import (
@@ -36,14 +35,76 @@ DEFAULT_BAUDRATE = 19200
 BUSY_RETRY_DELAY = 0.5
 BUSY_RETRY_MAX_ATTEMPTS = 3
 DIM66_QUIET_WINDOW = 0.09
-LATE_DIM66_ACK_GUARD = 0.05
+LATE_DIM66_ACK_GUARD = 0.015
+STATUS_REPLY_ACK_WINDOW = 0.025
 RECONNECT_BACKOFF_STEPS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 10.0)
 RawFrameCallback = Callable[[Literal["rx", "tx"], str], Any]
+
+_BUSY_ERRNOS: frozenset[int] = frozenset(
+    code
+    for code in (
+        getattr(errno, "EBUSY", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+    )
+    if isinstance(code, int)
+)
 
 _LEADING_OCTETS_RE = re.compile(rb"^[0-9*]+")
 _SENSITIVE_WIRE_BYTES_RE = re.compile(rb"(\*#13\*\*(?:10|12)\*)[0-9*]+")
 _TRAILING_OPEN_SENSITIVE_BYTES_RE = re.compile(rb"(\*#13\*\*(?:10|12)\*)[0-9*]*\Z")
 _SENSITIVE_WIRE_TEXT_RE = re.compile(r"(\*#13\*\*(?:10|12)\*)[0-9*]+")
+_WHO2_UP_DOWN_PREFIX_RE = re.compile(r"^\*0*2\*0*[12]\*")
+
+
+async def open_serial_connection(**kwargs: Any) -> tuple[Any, Any]:
+    """Open an exclusive serial connection via ``serialx`` (imported lazily)."""
+    from serialx import open_serial_connection as _serialx_open
+
+    return await _serialx_open(**kwargs)
+
+
+def _serial_exception_type() -> type[Exception]:
+    """Return ``serialx.SerialException`` when loaded, else ``OSError``."""
+    mod = sys.modules.get("serialx")
+    exc_type = getattr(mod, "SerialException", None)
+    if isinstance(exc_type, type) and issubclass(exc_type, Exception):
+        return exc_type
+    return OSError
+
+
+def _initial_firmware(
+    gateway: Any,
+) -> tuple[str | None, tuple[int, int, int] | None]:
+    """Extract initial firmware string and 3-int tuple from a gateway or profile."""
+    raw_fw = getattr(gateway, "firmware_version", None)
+    if not raw_fw:
+        profile = getattr(gateway, "profile", None)
+        raw_fw = getattr(profile, "firmware_version", None)
+    if not isinstance(raw_fw, str) or not raw_fw.strip():
+        return None, None
+    fw_str = raw_fw.strip()
+    parts = fw_str.split(".")
+    if len(parts) == 3 and all(p.isascii() and p.isdigit() for p in parts):
+        return fw_str, (int(parts[0]), int(parts[1]), int(parts[2]))
+    return fw_str, None
+
+
+def _zigbee_node_id(msg: OWNMessage) -> str | None:
+    """Extract ZigBee node ID from ``<ADDR><UNIT>#9`` with or without gateway context."""
+    if msg.zigbee_device_id is not None:
+        return msg.zigbee_device_id
+    w = msg.where
+    if (
+        isinstance(w, str)
+        and 3 <= len(w) <= 12
+        and w.isascii()
+        and w.isdigit()
+        and msg.where_param == ["9"]
+        and 1 <= int(w[:-2]) <= 4294967295
+    ):
+        return w[:-2]
+    return None
 
 
 def _redact_wire_bytes(data: bytes) -> bytes:
@@ -102,6 +163,8 @@ class AsyncSerialTransport(OWNTransport):
         self._reader_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._supervisor_restore_task: asyncio.Task[None] | None = None
+        self._connect_lock = asyncio.Lock()
+        self._connect_seq: int = 0
         self._command_lock = asyncio.Lock()
         self._pending_future: (
             asyncio.Future[list[OWNMessage | str] | bool | None] | None
@@ -110,15 +173,18 @@ class AsyncSerialTransport(OWNTransport):
         self._pending_frames: list[OWNMessage | str] = []
         self._pending_busy = False
         self._pending_nack = False
+        self._pending_status_ack_window: float = STATUS_REPLY_ACK_WINDOW
         self._scan_pending_supervisor = False
         self._dim66_quiet_handle: asyncio.TimerHandle | None = None
+        self._status_reply_quiet_handle: asyncio.TimerHandle | None = None
         self._orphan_dim66_ack_until: float = 0.0
         self._rx_buf = bytearray()
         self._redact_tail: bytes = b""
         self._redact_in_dim_payload = False
 
-        self._firmware_version: str | None = None
-        self._firmware_tuple: tuple[int, int, int] | None = None
+        init_fw_str, init_fw_tuple = _initial_firmware(self._gateway)
+        self._firmware_version: str | None = init_fw_str
+        self._firmware_tuple: tuple[int, int, int] | None = init_fw_tuple
         self._ieee_address: str | None = None
         self._connected = False
         self._handshaking = False
@@ -185,13 +251,18 @@ class AsyncSerialTransport(OWNTransport):
             return None
 
     def _classify_open_error(self, error: Exception) -> OWNConnectionError:
-        err_no = getattr(error, "errno", None)
-        cause_no = getattr(getattr(error, "__cause__", None), "errno", None)
-        if err_no == errno.EBUSY or cause_no == errno.EBUSY:
-            return OWNConnectionError(
-                f"Serial port {self.port} is busy ({error})",
-                reason="port_busy",
-            )
+        for candidate in (
+            error,
+            getattr(error, "__cause__", None),
+            getattr(error, "__context__", None),
+        ):
+            if isinstance(candidate, BlockingIOError) or (
+                getattr(candidate, "errno", None) in _BUSY_ERRNOS
+            ):
+                return OWNConnectionError(
+                    f"Serial port {self.port} is busy ({error})",
+                    reason="port_busy",
+                )
         return OWNConnectionError(
             f"Could not open serial port {self.port}: {error}",
             reason="cannot_connect",
@@ -199,17 +270,17 @@ class AsyncSerialTransport(OWNTransport):
 
     async def _close_streams(self) -> None:
         reader_task = self._reader_task
+        writer = self._writer
         self._reader_task = None
+        self._reader = None
+        self._writer = None
         if reader_task is not None and reader_task is not asyncio.current_task():
             reader_task.cancel()
             await asyncio.gather(reader_task, return_exceptions=True)
 
-        writer = self._writer
-        self._reader = None
-        self._writer = None
         if writer is not None:
             writer.close()
-            with contextlib.suppress(OSError, SerialException):
+            with contextlib.suppress(OSError, _serial_exception_type()):
                 await writer.wait_closed()
 
     async def _run_handshake(self) -> bool:
@@ -219,6 +290,8 @@ class AsyncSerialTransport(OWNTransport):
 
         keep = await self.send(OWNGatewayCommand.keep_connect())
         if not keep:
+            if self._writer is None or self._stopping:
+                return False
             err = OWNProtocolError(
                 f"No OpenZigBee interface response on {self.port}",
                 frame="*13*60*##",
@@ -231,6 +304,8 @@ class AsyncSerialTransport(OWNTransport):
         fw_resp = await self.send(
             OWNGatewayCommand.request_firmware_version(), is_status_request=True
         )
+        if fw_resp is None:
+            return False
         if isinstance(fw_resp, list):
             for item in fw_resp:
                 if (
@@ -241,11 +316,15 @@ class AsyncSerialTransport(OWNTransport):
                     self._firmware_tuple = item.firmware_version_tuple
                     break
 
-        await self.send(OWNGatewayCommand.enable_supervisor())
+        sup_resp = await self.send(OWNGatewayCommand.enable_supervisor())
+        if sup_resp is None:
+            return False
 
         ieee_resp = await self.send(
             OWNGatewayCommand("*#13**12##"), is_status_request=True
         )
+        if ieee_resp is None:
+            return False
         if isinstance(ieee_resp, list):
             for item in ieee_resp:
                 if (
@@ -254,9 +333,12 @@ class AsyncSerialTransport(OWNTransport):
                 ):
                     self._ieee_address = item.ieee_address
                     break
+
+        self._last_error = None
         return True
 
     async def _open_and_handshake(self, *, raise_on_error: bool = False) -> bool:
+        attempt_seq = self._connect_seq
         if (
             self._reader is not None
             or self._writer is not None
@@ -266,12 +348,12 @@ class AsyncSerialTransport(OWNTransport):
 
         self._last_error = None
         try:
-            self._reader, self._writer = await open_serial_connection(
+            reader, writer = await open_serial_connection(
                 url=self.port,
                 baudrate=self.baudrate,
                 exclusive=True,
             )
-        except (OSError, SerialException, TimeoutError, ValueError) as error:
+        except (OSError, _serial_exception_type(), TimeoutError, ValueError) as error:
             err = self._classify_open_error(error)
             self._last_error = err
             self._logger.error(
@@ -281,6 +363,20 @@ class AsyncSerialTransport(OWNTransport):
                 raise err from error
             return False
 
+        if self._stopping or attempt_seq != self._connect_seq:
+            writer.close()
+            with contextlib.suppress(OSError, _serial_exception_type()):
+                await writer.wait_closed()
+            closed_err = OWNConnectionError(
+                f"Serial connection closed while opening {self.port}",
+                reason="connection_closed",
+            )
+            self._last_error = closed_err
+            if raise_on_error:
+                raise closed_err
+            return False
+
+        self._reader, self._writer = reader, writer
         self._reader_task = asyncio.create_task(self._read_loop())
         self._handshaking = True
         try:
@@ -297,21 +393,35 @@ class AsyncSerialTransport(OWNTransport):
         finally:
             self._handshaking = False
 
+        if self._stopping or self._writer is None or attempt_seq != self._connect_seq:
+            abort_err = self._last_error or OWNConnectionError(
+                f"Serial connection closed during handshake on {self.port}",
+                reason="connection_closed",
+            )
+            await self._close_streams()
+            self._last_error = abort_err
+            if raise_on_error:
+                raise abort_err
+            return False
+
         self._auto_reconnect_enabled = self._reconnect
         self._set_connected(True)
         return True
 
     async def connect(self, *, raise_on_error: bool = False) -> bool:
-        if self._connected:
-            return True
-        reconnect_task = self._reconnect_task
-        self._reconnect_task = None
-        if reconnect_task is not None and reconnect_task is not asyncio.current_task():
-            reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reconnect_task
-        self._stopping = False
-        return await self._open_and_handshake(raise_on_error=raise_on_error)
+        async with self._connect_lock:
+            if self._connected:
+                return True
+            reconnect_task = self._reconnect_task
+            self._reconnect_task = None
+            if reconnect_task is not None and reconnect_task is not asyncio.current_task():
+                reconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reconnect_task
+            self._auto_reconnect_enabled = False
+            self._stopping = False
+            self._connect_seq += 1
+            return await self._open_and_handshake(raise_on_error=raise_on_error)
 
     async def _reconnect_loop(self) -> None:
         attempt = 0
@@ -387,10 +497,10 @@ class AsyncSerialTransport(OWNTransport):
             cand_text = frame[idx:]
             cand = self._parse_frame(cand_text)
             if cand is not None and (
-                frame[idx - 1] == "#"
-                or frame.startswith("*#", idx)
+                (frame[idx - 1] == "#" and not frame.startswith("*#", idx))
+                or (isinstance(cand, OWNSignaling) and frame.startswith("*#*", idx))
                 or cand.is_zigbee
-                or (cand.who == 13 and cand.where == "" and cand.dimension is None)
+                or (cand.who == 13 and cand.where == "")
             ):
                 corrupted_prefix = frame[:idx]
                 if self._logger.isEnabledFor(logging.DEBUG):
@@ -405,13 +515,16 @@ class AsyncSerialTransport(OWNTransport):
         return frame
 
     async def _read_loop(self) -> None:
-        assert self._reader is not None
+        reader = self._reader
+        writer = self._writer
+        assert reader is not None
         self._rx_buf.clear()
         self._redact_tail = b""
         self._redact_in_dim_payload = False
+        cancelled = False
         try:
             while not self._stopping:
-                chunk = await self._reader.read(READ_CHUNK_SIZE)
+                chunk = await reader.read(READ_CHUNK_SIZE)
                 if not chunk:
                     raise asyncio.IncompleteReadError(bytes(self._rx_buf), None)
                 if self._logger.isEnabledFor(logging.DEBUG):
@@ -449,12 +562,13 @@ class AsyncSerialTransport(OWNTransport):
                         len(self._rx_buf),
                     )
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except (
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,
             OSError,
-            SerialException,
+            _serial_exception_type(),
         ) as error:
             if not self._stopping:
                 self._logger.warning(
@@ -466,14 +580,24 @@ class AsyncSerialTransport(OWNTransport):
             self._redact_tail = b""
             self._redact_in_dim_payload = False
             self._cancel_dim66_quiet_window()
+            self._cancel_status_reply_window()
             self._set_connected(False)
-            writer = self._writer
+            if self._reader is reader:
+                self._reader = None
+            if self._writer is writer:
+                self._writer = None
             if writer is not None:
                 writer.close()
             pending = self._pending_future
             if pending is not None and not pending.done():
                 pending.set_result(None)
-            if not self._stopping and self._auto_reconnect_enabled:
+            if (
+                not cancelled
+                and not self._stopping
+                and not self._handshaking
+                and self._auto_reconnect_enabled
+                and (self._reconnect_task is None or self._reconnect_task.done())
+            ):
                 self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
     def _cancel_dim66_quiet_window(self) -> None:
@@ -490,13 +614,28 @@ class AsyncSerialTransport(OWNTransport):
         if target_future is self._pending_future and not target_future.done():
             target_future.set_result(list(self._pending_frames) or True)
 
+    def _cancel_status_reply_window(self) -> None:
+        handle = self._status_reply_quiet_handle
+        self._status_reply_quiet_handle = None
+        if handle is not None:
+            handle.cancel()
+
+    def _finish_status_reply_window(
+        self,
+        target_future: asyncio.Future[list[OWNMessage | str] | bool | None],
+    ) -> None:
+        self._status_reply_quiet_handle = None
+        if target_future is self._pending_future and not target_future.done():
+            target_future.set_result(list(self._pending_frames) or True)
+
     def _apply_rx_quirks(
         self, raw_frame: str, parsed: OWNMessage | None
     ) -> OWNMessage | None:
-        """Apply bidirectional WHO 2 Up/Down swap on RX for ``fw <= (1, 2, 0)``."""
+        """Apply bidirectional WHO 2 Up/Down swap on RX for ZigBee ``fw <= (1, 2, 0)``."""
         if (
             self._firmware_tuple is not None
             and self._firmware_tuple <= (1, 2, 0)
+            and _has_zigbee_context(self._gateway)
             and parsed is not None
             and parsed.who == 2
             and parsed.dimension is None
@@ -504,8 +643,7 @@ class AsyncSerialTransport(OWNTransport):
             and parsed.what in (1, 2)
         ):
             swapped_what = 2 if parsed.what == 1 else 1
-            rewritten = re.sub(
-                rf"^\*2\*{parsed.what}\*",
+            rewritten = _WHO2_UP_DOWN_PREFIX_RE.sub(
                 f"*2*{swapped_what}*",
                 raw_frame,
                 count=1,
@@ -514,18 +652,18 @@ class AsyncSerialTransport(OWNTransport):
         return parsed
 
     def _apply_tx_quirks(self, text: str, msg_obj: OWNMessage) -> str:
-        """Apply bidirectional WHO 2 Up/Down swap on TX for ``fw <= (1, 2, 0)``."""
+        """Apply bidirectional WHO 2 Up/Down swap on TX for ZigBee ``fw <= (1, 2, 0)``."""
         if (
             self._firmware_tuple is not None
             and self._firmware_tuple <= (1, 2, 0)
+            and _has_zigbee_context(self._gateway)
             and msg_obj.who == 2
             and msg_obj.dimension is None
             and not msg_obj.what_param
             and msg_obj.what in (1, 2)
         ):
             swapped_what = 2 if msg_obj.what == 1 else 1
-            return re.sub(
-                rf"^\*2\*{msg_obj.what}\*",
+            return _WHO2_UP_DOWN_PREFIX_RE.sub(
                 f"*2*{swapped_what}*",
                 text,
                 count=1,
@@ -561,8 +699,6 @@ class AsyncSerialTransport(OWNTransport):
         if request.who == 13 and request.dimension == 66:
             if parsed.dimension != 66:
                 return False
-            if not parsed.where and parsed.dimension_value == ["0"]:
-                return True
             req_idx = (
                 request.dimension_param[0]
                 if request.dimension_param
@@ -573,8 +709,9 @@ class AsyncSerialTransport(OWNTransport):
                 if isinstance(parsed_idx, int):
                     return parsed_idx == int(req_idx)
                 return False
-            if request.zigbee_device_id is not None:
-                return parsed.zigbee_device_id == request.zigbee_device_id
+            req_node = _zigbee_node_id(request)
+            if req_node is not None:
+                return _zigbee_node_id(parsed) == req_node
             return (
                 parsed.where == request.where
                 and parsed.where_param == request.where_param
@@ -582,8 +719,22 @@ class AsyncSerialTransport(OWNTransport):
         if request.who == 13 and request.dimension == 73:
             if parsed.dimension != 73:
                 return False
-            if request.dimension_param:
-                return parsed.dimension_param == request.dimension_param
+            req_idx73 = (
+                request.dimension_param[0]
+                if request.dimension_param
+                else (request.dimension_value[0] if request.dimension_value else None)
+            )
+            if req_idx73 is not None:
+                parsed_idx73 = (
+                    parsed.dimension_param[0]
+                    if parsed.dimension_param
+                    else (
+                        parsed.dimension_value[0]
+                        if len(parsed.dimension_value) >= 2
+                        else None
+                    )
+                )
+                return parsed_idx73 == req_idx73
             return (
                 parsed.where == request.where
                 and parsed.where_param == request.where_param
@@ -596,6 +747,11 @@ class AsyncSerialTransport(OWNTransport):
             if request.who == 1 and request.dimension == 1:
                 return parsed.dimension in (1, 4)
             return parsed.dimension == request.dimension
+        if request.who in (1, 2) and (
+            request.is_zigbee
+            or (bool(request.where_param) and request.where_param[-1] == "9")
+        ):
+            return False
         return True
 
     def _process_frame(self, raw_frame: str) -> None:
@@ -639,6 +795,7 @@ class AsyncSerialTransport(OWNTransport):
             if parsed.is_busy_nack():
                 self._pending_busy = True
                 return
+            self._cancel_status_reply_window()
             if parsed.is_ack():
                 if (
                     self._pending_request is not None
@@ -669,6 +826,7 @@ class AsyncSerialTransport(OWNTransport):
             is_reply = (
                 pending is not None
                 and not pending.done()
+                and not self._pending_busy
                 and self._matches_status_reply_quirk(self._pending_request, parsed)
             )
             if is_reply and isinstance(parsed, OWNEvent):
@@ -681,7 +839,12 @@ class AsyncSerialTransport(OWNTransport):
                 and self._firmware_tuple is not None
                 and self._firmware_tuple <= (1, 2, 3)
             ):
-                pending.set_result(list(self._pending_frames) or True)
+                self._cancel_status_reply_window()
+                self._status_reply_quiet_handle = asyncio.get_running_loop().call_later(
+                    self._pending_status_ack_window,
+                    self._finish_status_reply_window,
+                    pending,
+                )
             return
 
         if (
@@ -742,57 +905,65 @@ class AsyncSerialTransport(OWNTransport):
         del is_status_request
         if not (self._connected or self._handshaking) or self._writer is None:
             raise RuntimeError("Serial transport is not connected")
-        self._last_error = None
 
         # Serialised once, terminator included: the frame checked is the
         # frame parsed, logged and written.
         text = str(message)
         if not text.endswith("##"):
             text += "##"
-        reason = destructive_frame_reason(text)
-        if reason is not None:
-            err: OWNError = destructive_frame_error(text, reason)
-            self._last_error = err
-            self._logger.error(
-                "%s Refusing to send `%s`: %s.",
-                self.log_id,
-                text,
-                reason,
-            )
-            if raise_on_error:
-                raise err
-            return None
-        msg_obj = (
-            message if isinstance(message, OWNMessage) else self._parse_frame(text)
-        )
-        if (
-            msg_obj is None
-            or not msg_obj.is_valid
-            or isinstance(msg_obj, OWNSignaling)
-        ):
-            err = OWNProtocolError(
-                f"Invalid OpenWebNet frame `{text}`",
-                frame=text,
-                reason="invalid_frame",
-            )
-            self._last_error = err
-            self._logger.error(
-                "%s Refusing to send invalid OpenWebNet frame `%s`.",
-                self.log_id,
-                text,
-            )
-            if raise_on_error:
-                raise err
-            return None
+        safe_text = _redact_wire_text(text)
 
         effective_timeout = COMMAND_TIMEOUT if timeout is None else timeout
         max_attempts = BUSY_RETRY_MAX_ATTEMPTS if self._busy_retry else 1
 
         async with self._command_lock:
+            self._last_error = None
+            reason = destructive_frame_reason(text)
+            if reason is not None:
+                err: OWNError = destructive_frame_error(safe_text, reason)
+                self._last_error = err
+                self._logger.error(
+                    "%s Refusing to send `%s`: %s.",
+                    self.log_id,
+                    safe_text,
+                    reason,
+                )
+                if raise_on_error:
+                    raise err
+                return None
+            msg_obj = (
+                message
+                if isinstance(message, OWNMessage)
+                else self._parse_frame(text)
+            )
+            if (
+                msg_obj is None
+                or not msg_obj.is_valid
+                or isinstance(msg_obj, OWNSignaling)
+            ):
+                err = OWNProtocolError(
+                    f"Invalid OpenWebNet frame `{safe_text}`",
+                    frame=safe_text,
+                    reason="invalid_frame",
+                )
+                self._last_error = err
+                self._logger.error(
+                    "%s Refusing to send invalid OpenWebNet frame `%s`.",
+                    self.log_id,
+                    safe_text,
+                )
+                if raise_on_error:
+                    raise err
+                return None
+
             for attempt in range(1, max_attempts + 1):
-                if not (self._connected or self._handshaking) or self._writer is None:
+                if (
+                    not (self._connected or self._handshaking)
+                    or self._writer is None
+                    or self._stopping
+                ):
                     err = OWNConnectionError(
-                        f"Serial connection lost before sending `{text}`",
+                        f"Serial connection lost before sending `{safe_text}`",
                         reason="connection_lost",
                     )
                     self._last_error = err
@@ -801,11 +972,15 @@ class AsyncSerialTransport(OWNTransport):
                     return None
 
                 loop = asyncio.get_running_loop()
+                self._orphan_dim66_ack_until = 0.0
                 self._pending_future = loop.create_future()
                 self._pending_request = msg_obj
                 self._pending_frames = []
                 self._pending_busy = False
                 self._pending_nack = False
+                self._pending_status_ack_window = min(
+                    STATUS_REPLY_ACK_WINDOW, max(0.001, effective_timeout * 0.5)
+                )
 
                 try:
                     wire_text = self._apply_tx_quirks(text, msg_obj)
@@ -840,7 +1015,7 @@ class AsyncSerialTransport(OWNTransport):
                                 self._logger.debug(
                                     "%s Gateway busy (`*#*6##` + `*#*0##`) on `%s`; retrying in %.1fs (%d/%d).",
                                     self.log_id,
-                                    text,
+                                    safe_text,
                                     BUSY_RETRY_DELAY,
                                     attempt,
                                     max_attempts,
@@ -849,11 +1024,11 @@ class AsyncSerialTransport(OWNTransport):
                                 self._logger.warning(
                                     "%s Gateway busy (`*#*6##` + `*#*0##`) rejected `%s`.",
                                     self.log_id,
-                                    text,
+                                    safe_text,
                                 )
                                 err = OWNNackError(
-                                    f"Gateway busy (NACK) for `{text}`",
-                                    frame=text,
+                                    f"Gateway busy (NACK) for `{safe_text}`",
+                                    frame=safe_text,
                                     responses=list(self._pending_frames),
                                     reason="busy_nack",
                                     busy=True,
@@ -864,8 +1039,8 @@ class AsyncSerialTransport(OWNTransport):
                                 return None
                         else:
                             err = OWNNackError(
-                                f"Gateway rejected message `{text}` with NACK",
-                                frame=text,
+                                f"Gateway rejected message `{safe_text}` with NACK",
+                                frame=safe_text,
                                 responses=list(self._pending_frames),
                                 reason="nack",
                                 busy=False,
@@ -875,15 +1050,19 @@ class AsyncSerialTransport(OWNTransport):
                                 raise err
                             return None
                     else:
-                        if not (self._connected or self._handshaking) or self._stopping:
+                        if (
+                            not (self._connected or self._handshaking)
+                            or self._writer is None
+                            or self._stopping
+                        ):
                             err = OWNConnectionError(
-                                f"Serial connection lost before acknowledgement of `{text}`",
+                                f"Serial connection lost before acknowledgement of `{safe_text}`",
                                 reason="connection_lost",
                             )
                         else:
                             err = OWNProtocolError(
-                                f"Unexpected signaling response to `{text}`",
-                                frame=text,
+                                f"Unexpected signaling response to `{safe_text}`",
+                                frame=safe_text,
                                 reason="protocol_error",
                             )
                         self._last_error = err
@@ -896,25 +1075,25 @@ class AsyncSerialTransport(OWNTransport):
                     self._logger.warning(
                         "%s Timed out waiting for serial response to `%s`.",
                         self.log_id,
-                        text,
+                        safe_text,
                     )
                     err = OWNTimeoutError(
-                        f"Timed out waiting for serial response to `{text}`",
+                        f"Timed out waiting for serial response to `{safe_text}`",
                         reason="command_timeout",
                     )
                     self._last_error = err
                     if raise_on_error:
                         raise err from error
                     return None
-                except (OSError, SerialException) as error:
+                except (OSError, _serial_exception_type()) as error:
                     self._logger.warning(
                         "%s Serial write failed for `%s`: %s",
                         self.log_id,
-                        text,
+                        safe_text,
                         error,
                     )
                     err = OWNConnectionError(
-                        f"Serial write failed for `{text}` ({error})",
+                        f"Serial write failed for `{safe_text}` ({error})",
                         reason="connection_lost",
                     )
                     self._last_error = err
@@ -923,6 +1102,7 @@ class AsyncSerialTransport(OWNTransport):
                     return None
                 finally:
                     self._cancel_dim66_quiet_window()
+                    self._cancel_status_reply_window()
                     self._pending_future = None
                     self._pending_request = None
                     self._pending_frames = []
@@ -934,11 +1114,13 @@ class AsyncSerialTransport(OWNTransport):
         return None  # pragma: no cover
 
     async def disconnect(self) -> None:
+        self._connect_seq += 1
         self._stopping = True
         self._auto_reconnect_enabled = False
         self._scan_pending_supervisor = False
         self._orphan_dim66_ack_until = 0.0
         self._cancel_dim66_quiet_window()
+        self._cancel_status_reply_window()
 
         reconnect_task = self._reconnect_task
         self._reconnect_task = None

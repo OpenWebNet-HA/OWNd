@@ -16,6 +16,7 @@ from __future__ import annotations
 from OWNd.connection import OWNCommandSession, OWNGateway
 from OWNd.exceptions import OWNNackError
 from OWNd.message import (
+    OWNAutomationCommand,
     OWNCommand,
     OWNGatewayCommand,
     OWNLightingCommand,
@@ -116,6 +117,12 @@ async def zigbee_serial_contract() -> tuple[str | None, bool, tuple[int, int, in
     await serial_transport.send(OWNGatewayCommand.disable_supervisor())
     await serial_transport.send(OWNGatewayCommand.request_product_count())
     await serial_transport.send(OWNGatewayCommand.get_product_info(0), timeout=35.0)
+    await serial_transport.send(
+        OWNAutomationCommand.set_shutter_level("32818401#9", 50, gateway=profile)
+    )
+    await serial_transport.send(
+        OWNAutomationCommand.set_shutter_level("32818401#9", 50, zigbee=True)
+    )
     parsed = OWNMessage.parse("*1*1*12345601#9##", gateway=profile)
     is_zb = parsed.is_zigbee if parsed is not None else False
     zb_where = parsed.zigbee_where if parsed is not None else None

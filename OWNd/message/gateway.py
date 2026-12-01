@@ -149,7 +149,7 @@ ZIGBEE_DEVICE_TYPES: dict[int, str] = {
     268: "Motion Detector",
     269: "Switch Motion Detector II",
     270: "Motion Detector II",
-    271: "Auxiliary Motion Control",
+    271: "Auxiliary Toggle Control",
     272: "SCS Auxiliary Toggle Control",
     273: "Multifunction Scenario Control",
     274: "On/Off Control",
@@ -338,7 +338,12 @@ class OWNGatewayEvent(OWNEvent):
             self._device_type = WHO13_DEVICE_TYPES.get(code, f"Unknown ({code})")
             self._human_readable_log = f"Gateway device type is: {self._device_type}."
 
-        elif self._dimension == 16 and len(self._dimension_value) >= 3:
+        elif (
+            self._dimension == 16
+            and not self._where
+            and not self._where_param
+            and len(self._dimension_value) >= 3
+        ):
             self._firmware_version = f"{self._dimension_value[0]}.{self._dimension_value[1]}.{self._dimension_value[2]}"  # pylint: disable=line-too-long
             if all(_is_ascii_digits(v) for v in self._dimension_value[:3]):
                 self._firmware_version_tuple = (
@@ -433,6 +438,7 @@ class OWNGatewayEvent(OWNEvent):
 
         elif (
             self._dimension == 66
+            and bool(self._where)
             and self._dimension_value
             and all(_is_ascii_digits(v) for v in self._dimension_value)
         ):
@@ -445,12 +451,6 @@ class OWNGatewayEvent(OWNEvent):
                     self._zigbee_product_index = int(self._dimension_param[0])
                 dev_code = int(self._dimension_value[0])
             elif (
-                not self._where
-                and not self._dimension_param
-                and self._dimension_value == ["0"]
-            ):
-                dev_code = 0
-            elif (
                 len(self._dimension_value) == 1
                 and not self._dimension_param
                 and self._where_param == ["9"]
@@ -458,9 +458,12 @@ class OWNGatewayEvent(OWNEvent):
                 and len(self._where) >= 3
                 and _is_ascii_digits(self._where)
                 and self._where.endswith("00")
+                and int(self._dimension_value[0]) < 256
             ):
                 # Live Legrand 3578 fw 1.2.3 offline reply:
-                # *#13*<ADDR>00#9*66*<INDEX>## (+ *#*0## NACK).
+                # *#13*<ADDR>00#9*66*<INDEX>## (+ *#*0## NACK), where <INDEX> is 0..174 (< 256).
+                # Direct unit-00 queries (*#13*<ADDR>00#9*66##) for infrastructure devices
+                # (1024, 1025, 1029 repeater, 1030 interface) return <DEV_ID> >= 256.
                 self._zigbee_product_index = int(self._dimension_value[0])
                 self._is_zigbee_product_unreachable = True
                 self._human_readable_log = (
@@ -669,6 +672,15 @@ class OWNGatewayCommand(OWNCommand):
 
         # Dimension requests carry no values and are valid as-is.
         if self.is_request:
+            if (
+                self._dimension == 66
+                and not self._where
+                and len(self._dimension_value) == 1
+                and _is_ascii_digits(self._dimension_value[0])
+            ):
+                self._human_readable_log = (
+                    f"Requesting ZigBee product info at index {int(self._dimension_value[0])}."
+                )
             return
 
         if self._what in _ZIGBEE_COMMAND_LOGS:

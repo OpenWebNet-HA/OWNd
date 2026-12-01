@@ -414,22 +414,23 @@ class OWNCommandSession(OWNSession):
         return False
 
     async def _read_command_response(
-        self,
+        self, timeout: float | None = None
     ) -> tuple[OWNSignaling, list[OWNMessage | str]]:
         """Read a bounded command response through its final ACK or NACK.
 
         Status and dimension frames preceding the signaling terminator are
         returned to the caller instead of being discarded.
         """
+        effective_timeout = COMMAND_TIMEOUT if timeout is None else timeout
         collected: list[OWNMessage | str] = []
         # Mask any inherited _NEGOTIATE_STREAMS ContextVar (e.g. from a task
         # spawned inside a subclass _negotiate() override) so command reads
         # always use this session's active self._stream_reader.
         streams_token = _NEGOTIATE_STREAMS.set(None)
         try:
-            async with asyncio.timeout(COMMAND_TIMEOUT):
+            async with asyncio.timeout(effective_timeout):
                 for _ in range(COMMAND_RESPONSE_MAX_FRAMES):
-                    raw_response = await self._read_frame(COMMAND_TIMEOUT)
+                    raw_response = await self._read_frame(effective_timeout)
                     try:
                         resulting_message = OWNMessage.parse(
                             raw_response, gateway=self._gateway
@@ -474,6 +475,7 @@ class OWNCommandSession(OWNSession):
         is_status_request: bool = False,
         *,
         raise_on_error: bool = False,
+        timeout: float | None = None,
     ) -> list[OWNMessage | str] | bool | None:
         """Send the attached message on an existing 'command' connection,
         actively reconnecting it if it had been reset.
@@ -491,10 +493,37 @@ class OWNCommandSession(OWNSession):
         iterative, never recursive, so a flapping connection can neither grow
         the call stack nor loop forever.
         """
-        async with self._send_lock:
-            return await self._locked_send(
-                message, is_status_request, raise_on_error=raise_on_error
+        if timeout is None:
+            async with self._send_lock:
+                return await self._locked_send(
+                    message, is_status_request, raise_on_error=raise_on_error
+                )
+
+        deadline = time.monotonic() + timeout
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._send_lock:
+                    return await self._locked_send(
+                        message,
+                        is_status_request,
+                        raise_on_error=raise_on_error,
+                        deadline=deadline,
+                    )
+        except TimeoutError as error:
+            frame = str(message)
+            err = OWNTimeoutError(
+                f"Timed out awaiting the complete response for `{frame}`",
+                reason="command_timeout",
             )
+            self._last_error = err
+            self._logger.warning(
+                "%s Timed out awaiting the complete response for `%s`.",
+                self._log_id,
+                message,
+            )
+            if raise_on_error:
+                raise err from error
+            return None
 
     def _refuse_destructive_frame(
         self,
@@ -527,6 +556,7 @@ class OWNCommandSession(OWNSession):
         is_status_request: bool = False,
         *,
         raise_on_error: bool = False,
+        deadline: float | None = None,
     ) -> list[OWNMessage | str] | bool | None:
         self._last_error = None
         # Serialised once: the frame checked is the frame parsed, raised and
@@ -720,7 +750,14 @@ class OWNCommandSession(OWNSession):
                 written = True
                 await self._stream_writer.drain()
 
-                resulting_message, collected = await self._read_command_response()
+                read_timeout = (
+                    None
+                    if deadline is None
+                    else max(0.0, deadline - time.monotonic())
+                )
+                resulting_message, collected = await self._read_command_response(
+                    timeout=read_timeout
+                )
 
                 if resulting_message.is_ack():
                     self._logger.debug(

@@ -1343,23 +1343,29 @@ class TestMoreEdgeCoverage:
             assert leap_err is not None
             assert getattr(leap_err, "_type", None) is None
 
-        # 7. Energy dimension 513 future (1417-1421) and past (1436-1440)
-        future_513 = OWNEnergyEvent.parse("*#18*71*513#12*1*100##")
-        assert future_513 is not None
-        assert future_513._type is not None
-        past_513 = OWNEnergyEvent.parse("*#18*71*513#1*1*100##")
-        assert past_513 is not None
-        assert past_513._type is not None
+        class MidYearDate(real_date):
+            @classmethod
+            def today(cls):
+                return real_date(2024, 6, 15)
 
-        # 8. Energy dimension 514 future (1424-1428), past (1430-1434), and invalid day in 513 (1441-1442)
-        future_514 = OWNEnergyEvent.parse("*#18*71*514#12*1*100##")
-        assert future_514 is not None
-        assert future_514._type is not None
-        past_514 = OWNEnergyEvent.parse("*#18*71*514#1*1*100##")
-        assert past_514 is not None
-        assert past_514._type is not None
-        invalid_513 = OWNEnergyEvent.parse("*#18*71*513#1*32*100##")
-        assert getattr(invalid_513, "_type", None) is None
+        with patch("OWNd.message.energy.datetime.date", MidYearDate):
+            # 7. Energy dimension 513 future (1417-1421) and past (1436-1440)
+            future_513 = OWNEnergyEvent.parse("*#18*71*513#12*1*100##")
+            assert future_513 is not None
+            assert future_513._type is not None
+            past_513 = OWNEnergyEvent.parse("*#18*71*513#1*1*100##")
+            assert past_513 is not None
+            assert past_513._type is not None
+
+            # 8. Energy dimension 514 future (1424-1428), past (1430-1434), and invalid day in 513 (1441-1442)
+            future_514 = OWNEnergyEvent.parse("*#18*71*514#12*1*100##")
+            assert future_514 is not None
+            assert future_514._type is not None
+            past_514 = OWNEnergyEvent.parse("*#18*71*514#1*1*100##")
+            assert past_514 is not None
+            assert past_514._type is not None
+            invalid_513 = OWNEnergyEvent.parse("*#18*71*513#1*32*100##")
+            assert getattr(invalid_513, "_type", None) is None
 
         # 9. Gateway date dimension 22 without timezone (line 1998)
         gw_cmd_no_tz = OWNGatewayCommand("*#13**#22*12*14*58**03*15*04*2026##")

@@ -41,15 +41,20 @@ class AsyncTcpTransport(OWNTransport):
 
     @property
     def last_error(self) -> OWNError | None:
-        if self._command_session is None:
-            return None
-        return self._command_session.last_error
+        if self._last_error is not None:
+            return self._last_error
+        if self._command_session is not None and self._command_session.last_error is not None:
+            return self._command_session.last_error
+        if self._event_session is not None:
+            return self._event_session.last_error
+        return None
 
     async def connect(self) -> bool:
         if self._event_session is not None or self._command_session is not None:
             await self.disconnect()
 
         self._stopping = False
+        self._last_error = None
         event_session = OWNEventSession(gateway=self.gateway, logger=self._logger)
         command_session = OWNCommandSession(gateway=self.gateway, logger=self._logger)
         self._event_session = event_session
@@ -130,6 +135,7 @@ class AsyncTcpTransport(OWNTransport):
     ) -> list[OWNMessage | str] | bool | None:
         if self._command_session is None:
             raise RuntimeError("TCP transport is not connected")
+        self._last_error = None
         if timeout is None:
             return await self._command_session.send(
                 message, is_status_request, raise_on_error=raise_on_error
@@ -137,12 +143,17 @@ class AsyncTcpTransport(OWNTransport):
         try:
             async with asyncio.timeout(timeout):
                 return await self._command_session.send(
-                    message, is_status_request, raise_on_error=raise_on_error
+                    message,
+                    is_status_request,
+                    raise_on_error=raise_on_error,
+                    timeout=timeout,
                 )
         except TimeoutError as error:
+            err = OWNTimeoutError(
+                f"Timed out awaiting response for `{message}`",
+                reason="command_timeout",
+            )
+            self._last_error = err
             if raise_on_error:
-                raise OWNTimeoutError(
-                    f"Timed out awaiting response for `{message}`",
-                    reason="command_timeout",
-                ) from error
+                raise err from error
             return None

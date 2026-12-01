@@ -28,7 +28,7 @@ It powers the [Home Assistant MyHOME integration](https://github.com/OpenWebNet-
 - **Strongly Typed CEN / CEN+ Command Builders (P2)**: Dedicated fluent builders (`OWNCenCommand`, `OWNCenPlusCommand`) with strict OpenWebNet golden corpus frame parity for short press, start pressure, still held, and release actions on pushbuttons.
 - **Thermoregulation Central Unit Coordination (P4)**: Dedicated builder support for 3550 (`#0`) and 4695 (`#0#1`) central units (`OWNHeatingCommand.set_central_mode`, `set_central_temperature`, `set_central_program`, `set_central_scenario`, `set_central_weekend`, `set_central_holiday`, `set_holiday_end_date`, `set_holiday_end_time`), enabling master heating/cooling state distribution.
 - **DALI Tunable White & Color Temperature**: Built-in support for DALI DT8 ballasts (F429 / F461) with Dimension 14 color temperature encoding and bidirectional Kelvin/mireds conversion.
-- **OpenWebNet Golden Corpus Validation**: Cross-checked and validated against the community OpenWebNet Golden Corpus (452 frame fixtures, 346 of them captured on community plants) ensuring exact frame encodings, dimensions, and edge cases.
+- **OpenWebNet Golden Corpus Validation**: Cross-checked and validated against the community OpenWebNet Golden Corpus (466 frame fixtures, 346 of them captured on community plants) ensuring exact frame encodings, dimensions, and edge cases.
 - **Serial & USB Dongle Support**: Built-in single-channel serial transport (`AsyncSerialTransport`) for the Legrand 3578 USB/ZigBee interface with in-band event and command-reply demultiplexing.
 - **Connection Resilience**:
   - Fail-closed SHA-1 and HMAC-SHA2 gateway authentication with constant-time signature verification.
@@ -36,7 +36,7 @@ It powers the [Home Assistant MyHOME integration](https://github.com/OpenWebNet-
   - Periodic application-level keepalives and passive watchdogs.
   - Non-blocking bounded timeouts on handshakes and commands to prevent event loop stalls.
   - Multi-frame response collection for large bus status sweeps (up to 256 frames).
-- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, 3488, F450, F452, F452V, F453, F453AV, F454, F455, F459, F460, F461, H4684, H4890, MH202, MH201, MH200, MH200N, L4686SDK, and conservative generic fallbacks).
+- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, 3488, F450, F452, F452V, F453, F453AV, F454, F455, F459, F460, F461, H4684, H4890, MH202, MH201, MH200, MH200N, L4686SDK, 3578, and conservative generic fallbacks).
 - **Modern Python & Strict 100% Test Coverage**: Designed for Python **3.11+**, tested continuously against Python 3.11, 3.12, 3.13, and 3.14 with strict **100.0% line coverage** unconditionally enforced across all core modules.
 
 ---

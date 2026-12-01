@@ -11,6 +11,7 @@ from OWNd.connection.command_session import destructive_frame_reason
 from OWNd.exceptions import OWNNackError
 from OWNd.message import (
     COARSE_PRESET_TO_PERCENT,
+    OWNAutomationCommand,
     OWNCommand,
     OWNEvent,
     OWNGatewayCommand,
@@ -22,6 +23,7 @@ from OWNd.message import (
     ZIGBEE_DEVICE_TYPES,
     ZIGBEE_PRESET_TO_PERCENT,
     ZIGBEE_STATUS_WHAT_TO_PERCENT,
+    is_coarse_dimmer_where,
     is_who13_boot_mode_frame,
     normalize_where,
     percent_to_zigbee_brightness_preset,
@@ -57,8 +59,9 @@ def test_legrand_3578_profile_and_aliases() -> None:
     assert profile.default_baudrate == 19200
     assert profile.command_session_idle_timeout is None
     assert profile.requires_password is False
+    assert profile.recommended_transition_mode == "hardware"
     assert profile.supports_audio is False
-    assert profile.supported_who == frozenset({WHO_LIGHTING, WHO_AUTOMATION, WHO_GATEWAY})
+    assert profile.supported_who == (WHO_LIGHTING, WHO_AUTOMATION, WHO_GATEWAY)
     assert profile.keepalive_summary == "N/A (serial)"
     assert get_gateway_profile("L4686SDK").transport_type == "serial"
     assert GatewayProfile("CustomSerial", transport_type="serial").keepalive_summary == "N/A (serial)"
@@ -142,22 +145,43 @@ def test_who13_zigbee_commands_and_builders() -> None:
         with pytest.raises(ValueError, match="non-negative integer"):
             OWNGatewayCommand.get_product_info(bad_idx)  # type: ignore[arg-type]
 
-    # Expanded WHO 13 empty-WHERE lifecycle commands (12, 22, 30..34)
+    # Client-only WHO 13 empty-WHERE commands (12, 30) parse as OWNGatewayCommand;
+    # dual indication/command frames (22, 31..34) parse as OWNGatewayEvent on
+    # OWNMessage.parse and OWNGatewayCommand on OWNCommand.parse.
     for what_code, log_word in (
         (12, "boot mode"),
-        (22, "Resetting"),
         (30, "Creating"),
-        (31, "Closing"),
-        (32, "Opening"),
-        (33, "Joining"),
-        (34, "Leaving"),
     ):
         empty_cmd = OWNMessage.parse(f"*13*{what_code}*##")
         assert isinstance(empty_cmd, OWNGatewayCommand)
         assert empty_cmd.is_valid is True
+        assert empty_cmd.is_command is True
         assert empty_cmd.what == what_code
         assert empty_cmd.where == ""
         assert log_word in empty_cmd.human_readable_log
+
+    for what_code, cmd_word, evt_word in (
+        (22, "Resetting", "reset"),
+        (31, "Closing", "closed"),
+        (32, "Opening", "opened"),
+        (33, "Joining", "joined"),
+        (34, "Leaving", "left"),
+    ):
+        for ctx in (None, Legrand3578Profile()):
+            empty_evt = OWNMessage.parse(f"*13*{what_code}*##", gateway=ctx)
+            assert isinstance(empty_evt, OWNGatewayEvent)
+            assert empty_evt.is_valid is True
+            assert empty_evt.is_event is True
+            assert empty_evt.is_command is False
+            assert empty_evt.what == what_code
+            assert empty_evt.where == ""
+            assert evt_word in empty_evt.human_readable_log
+
+            explicit_cmd = OWNCommand.parse(f"*13*{what_code}*##", gateway=ctx)
+            assert isinstance(explicit_cmd, OWNGatewayCommand)
+            assert explicit_cmd.is_command is True
+            assert explicit_cmd.is_event is False
+            assert cmd_word in explicit_cmd.human_readable_log
 
     # Addressed WHO 13 product commands (34 Leave, 61 Identify, 66 Supervisor)
     leave_prod = OWNCommand.parse("*13*34*700010000#9##", gateway=Legrand3578Profile())
@@ -196,6 +220,8 @@ def test_who13_zigbee_commands_and_builders() -> None:
 def test_who13_zigbee_event_decoders() -> None:
     """Verify DIM 12 EUI-64, DIM 16 firmware tuple, DIM 66 product info, and DIM 67 count."""
     assert ZIGBEE_DEVICE_TYPES[256] == "On/Off Switch"
+    assert ZIGBEE_DEVICE_TYPES[271] == "Auxiliary Toggle Control"
+    assert ZIGBEE_DEVICE_TYPES[272] == "SCS Auxiliary Toggle Control"
 
     # 8-octet EUI-64 vs 6-octet MAC
     eui_evt = OWNMessage.parse("*#13**12*0*3*80*0*0*1*2*3##")
@@ -248,12 +274,22 @@ def test_who13_zigbee_event_decoders() -> None:
     assert isinstance(dim66_unknown, OWNGatewayEvent)
     assert dim66_unknown.zigbee_device_type == "Unknown (9999)"
 
-    dim66_unreach = OWNMessage.parse("*#13**66*0##")
+    # Empty-WHERE *#13**66*<INDEX>## is a DIMENSION_REQUEST command, never an event
+    for idx in (0, 2):
+        dim66_query = OWNMessage.parse(f"*#13**66*{idx}##", gateway=Legrand3578Profile())
+        assert isinstance(dim66_query, OWNGatewayCommand)
+        assert dim66_query.is_request is True
+        assert dim66_query.is_dimension_request is True
+        assert dim66_query.is_event is False
+        assert f"index {idx}" in dim66_query.human_readable_log
+
+    # Spec §11.5.5 indexed unreachable reply (*#13*<ADDR>00#9*66#<INDEX>*0##)
+    dim66_unreach = OWNMessage.parse("*#13*700010000#9*66#0*0##", gateway=Legrand3578Profile())
     assert isinstance(dim66_unreach, OWNGatewayEvent)
     assert dim66_unreach.is_zigbee_product_unreachable is True
     assert dim66_unreach.zigbee_device_type_code == 0
     assert dim66_unreach.zigbee_device_type is None
-    assert dim66_unreach.zigbee_product_index is None
+    assert dim66_unreach.zigbee_product_index == 0
 
     dim66_two_zero = OWNMessage.parse("*#13*700010001#9*66*4*0##")
     assert isinstance(dim66_two_zero, OWNGatewayEvent)
@@ -272,7 +308,7 @@ def test_who13_zigbee_event_decoders() -> None:
         assert dim66_fw123_offline.is_zigbee_product_unreachable is True
         assert "index 2" in dim66_fw123_offline.human_readable_log
 
-    # Non-00 unit single-value reply preserves dev_code (256 -> On/Off Switch)
+    # Non-00 unit single-value reply preserves dev_code (256 -> On/Off Switch, 2 -> Scenario Control)
     dim66_unit01_single = OWNMessage.parse(
         "*#13*702053501#9*66*256##", gateway=Legrand3578Profile()
     )
@@ -282,8 +318,46 @@ def test_who13_zigbee_event_decoders() -> None:
     assert dim66_unit01_single.zigbee_device_type == "On/Off Switch"
     assert dim66_unit01_single.is_zigbee_product_unreachable is False
 
-    # Non-ASCII #param single value falls through safely (hits 432->434 branch)
-    dim66_non_ascii_param = OWNGatewayEvent("*#13**66#\uff10*256##")
+    dim66_unit01_scen = OWNMessage.parse(
+        "*#13*702053501#9*66*2##", gateway=Legrand3578Profile()
+    )
+    assert isinstance(dim66_unit01_scen, OWNGatewayEvent)
+    assert dim66_unit01_scen.zigbee_device_type_code == 2
+    assert dim66_unit01_scen.zigbee_device_type == "Scenario Control"
+    assert dim66_unit01_scen.is_zigbee_product_unreachable is False
+
+    # Unit-00 direct query reply with DEV_ID >= 256 (1029 repeater, 1030 interface)
+    for dev_id, expected_label in (
+        (1029, "Network Repeater"),
+        (1030, "OpenWebNet Interface"),
+    ):
+        dim66_u00_online = OWNMessage.parse(
+            f"*#13*700010000#9*66*{dev_id}##", gateway=Legrand3578Profile()
+        )
+        assert isinstance(dim66_u00_online, OWNGatewayEvent)
+        assert dim66_u00_online.zigbee_product_index is None
+        assert dim66_u00_online.zigbee_device_type_code == dev_id
+        assert dim66_u00_online.zigbee_device_type == expected_label
+        assert dim66_u00_online.is_zigbee_product_unreachable is False
+
+    # Direct OWNGatewayEvent on empty-WHERE DIM 66 is not decoded as unreachable
+    empty_dim66_evt = OWNGatewayEvent("*#13**66*0##")
+    assert empty_dim66_evt.is_zigbee_product_unreachable is False
+    assert empty_dim66_evt.zigbee_device_type_code is None
+
+    # Remote product DIM 16 (*#13*<ADDR>00#9*16*V*R*B##) is NOT coordinator firmware
+    remote_fw = OWNMessage.parse("*#13*700010000#9*16*1*0*2##", gateway=Legrand3578Profile())
+    assert isinstance(remote_fw, OWNGatewayEvent)
+    assert remote_fw.firmware_version is None
+    assert remote_fw.firmware_version_tuple is None
+
+    # Direct base OWNMessage instantiation on WHO 13 empty-WHERE indications vs commands
+    assert OWNMessage("*13*33*##").is_event is True
+    assert OWNMessage("*13*60*##").is_command is True
+    assert OWNEvent.parse("*13*60*##").is_event is True  # type: ignore[union-attr]
+
+    # Non-ASCII #param single value falls through safely
+    dim66_non_ascii_param = OWNGatewayEvent("*#13*702053501#9*66#\uff10*256##")
     assert dim66_non_ascii_param.zigbee_product_index is None
     assert dim66_non_ascii_param.zigbee_device_type_code == 256
 
@@ -387,11 +461,39 @@ def test_zigbee_context_gated_properties_and_scopes() -> None:
     assert msg_grp.is_general is False
     assert msg_grp.unique_id == "1-#25#9"
 
-    # Out-of-range group #0#9 / #65536#9, wired #0, and empty WHERE *#13## stay is_zigbee=False
-    assert OWNMessage.parse("*1*1*#0#9##", gateway=zb_profile).is_zigbee is False  # type: ignore[union-attr]
-    assert OWNMessage.parse("*1*1*#65536#9##", gateway=zb_profile).is_zigbee is False  # type: ignore[union-attr]
+    # Out-of-range / malformed #9 bounds (#0#9, #01#9, #65536#9, 000#9, >0xFFFFFFFF, 00#9, 1#9, 0#1#9)
+    # stay is_zigbee=False AND do NOT fall through to SCS is_area / is_general / is_group!
+    for malformed in (
+        "*1*1*#0#9##",
+        "*1*1*#01#9##",
+        "*1*1*#65536#9##",
+        "*1*1*000#9##",
+        "*1*1*001#9##",
+        "*1*1*429496729601#9##",
+        "*1*1*999999999901#9##",
+        "*1*1*00#9##",
+        "*1*1*1#9##",
+        "*1*1*0#1#9##",
+    ):
+        bad_zb = OWNMessage.parse(malformed, gateway=zb_profile)
+        assert bad_zb is not None, malformed
+        assert bad_zb.is_zigbee is False, malformed
+        assert bad_zb.is_general is False, malformed
+        assert bad_zb.is_area is False, malformed
+        assert bad_zb.is_group is False, malformed
+
+    # Max 32-bit node ID (4294967295) and max group (#65535#9) succeed
+    max_node = OWNMessage.parse("*1*1*429496729501#9##", gateway=zb_profile)
+    assert max_node is not None and max_node.is_zigbee is True
+    assert max_node.zigbee_device_id == "4294967295"
+    max_grp = OWNMessage.parse("*1*1*#65535#9##", gateway=zb_profile)
+    assert max_grp is not None and max_grp.is_zigbee is True and max_grp.group == 65535
+
+    # Wired #0 and empty WHERE *#13## stay non-ZigBee; wired #4#9 interface keeps SCS scopes
     assert OWNMessage.parse("*1*1*0##", gateway=zb_profile).is_zigbee is False  # type: ignore[union-attr]
     assert OWNMessage.parse("*#13##", gateway=zb_profile).is_zigbee is False  # type: ignore[union-attr]
+    assert OWNMessage.parse("*1*1*0#4#9##", gateway=zb_profile).is_general is True  # type: ignore[union-attr]
+    assert OWNMessage.parse("*1*1*1#4#9##", gateway=zb_profile).is_area is True  # type: ignore[union-attr]
 
     # Context-free / SCS / string gateway -> is_zigbee always False
     for ctx in (None, scs_profile, "/dev/ttyUSB0"):
@@ -541,19 +643,30 @@ def test_zigbee_dimmer_curve_status_reply_and_set_brightness() -> None:
     assert isinstance(zb_what0_reply, OWNLightingEvent)
     assert zb_what0_reply.zigbee_status_brightness_percent is None
 
-    # OWNLightingCommand.set_brightness with zigbee / gateway context
-    assert (
-        str(OWNLightingCommand.set_brightness("700030001#9", 0, 5, gateway=zb_profile))
-        == "*1*0*700030001#9##"
-    )
-    assert (
-        str(OWNLightingCommand.set_brightness("700030001#9", 5, gateway=zb_profile))
-        == "*1*2*700030001#9##"
-    )
-    assert (
-        str(OWNLightingCommand.set_brightness("700030001#9", 75, zigbee=True))
-        == "*1*9*700030001#9##"
-    )
+    # OWNLightingCommand.set_brightness with zigbee / gateway context + .brightness curve
+    cmd_off = OWNLightingCommand.set_brightness("700030001#9", 0, 5, gateway=zb_profile)
+    assert str(cmd_off) == "*1*0*700030001#9##"
+    assert cmd_off.brightness is None
+
+    cmd_5pct = OWNLightingCommand.set_brightness("700030001#9", 5, gateway=zb_profile)
+    assert str(cmd_5pct) == "*1*2*700030001#9##"
+    assert cmd_5pct.is_coarse_dimmer is True
+    assert cmd_5pct.brightness == 5
+
+    cmd_75pct = OWNLightingCommand.set_brightness("700030001#9", 75, zigbee=True)
+    assert str(cmd_75pct) == "*1*9*700030001#9##"
+    assert cmd_75pct.is_coarse_dimmer is True
+    assert cmd_75pct.brightness == 75
+
+    parsed_zb_cmd = OWNCommand.parse("*1*2*700030001#9##", gateway=zb_profile)
+    assert isinstance(parsed_zb_cmd, OWNLightingCommand)
+    assert parsed_zb_cmd.is_coarse_dimmer is True
+    assert parsed_zb_cmd.brightness == 5
+
+    scs_coarse_cmd = OWNLightingCommand.set_brightness("12", 1, coarse=True)
+    assert str(scs_coarse_cmd) == "*1*2*12##"
+    assert scs_coarse_cmd.brightness == 1
+
     assert (
         str(OWNLightingCommand.set_brightness("#25#9", 100, gateway=zb_profile))
         == "*1*10*#25#9##"
@@ -571,6 +684,55 @@ def test_zigbee_dimmer_curve_status_reply_and_set_brightness() -> None:
         )
         == "*#1*700030001#9*#1*150*0##"
     )
+
+    # zigbee_status_brightness_percent guards: DIM 1 and WHAT 1#SPEED return None
+    zb_dim1_reply = OWNMessage.parse(
+        "*#1*766835801#9*1*150*240##", gateway=zb_profile, is_status_reply=True
+    )
+    assert isinstance(zb_dim1_reply, OWNLightingEvent)
+    assert zb_dim1_reply.brightness == 50
+    assert zb_dim1_reply.transition == 240
+    assert zb_dim1_reply.is_coarse_dimmer is False
+    assert zb_dim1_reply.zigbee_status_brightness_percent is None
+    assert is_coarse_dimmer_where("766835801#9", gateway=zb_profile) is False
+
+    zb_dim4_reply = OWNMessage.parse(
+        "*#1*766835802#9*4*150*240##", gateway=zb_profile, is_status_reply=True
+    )
+    assert isinstance(zb_dim4_reply, OWNLightingEvent)
+    assert zb_dim4_reply.is_coarse_dimmer is False
+    assert is_coarse_dimmer_where("766835802#9", gateway=zb_profile) is False
+
+    zb_what1_speed = OWNMessage.parse(
+        "*1*1#5*766835801#9##", gateway=zb_profile, is_status_reply=True
+    )
+    assert isinstance(zb_what1_speed, OWNLightingEvent)
+    assert zb_what1_speed.zigbee_status_brightness_percent is None
+
+    # WHO 2 DIM 11 ZigBee shutter level writes omit SCS #001 priority
+    shutter_zb_gw = OWNAutomationCommand.set_shutter_level(
+        "32818401#9", 50, gateway=zb_profile
+    )
+    assert str(shutter_zb_gw) == "*#2*32818401#9*#11*50##"
+    assert shutter_zb_gw.is_zigbee is True
+
+    shutter_zb_flag = OWNAutomationCommand.set_shutter_level(
+        "0#01#9", 75, zigbee=True
+    )
+    assert str(shutter_zb_flag) == "*#2*0#01#9*#11*75##"
+
+    shutter_scs_default = OWNAutomationCommand.set_shutter_level("31", 50)
+    assert str(shutter_scs_default) == "*#2*31*#11#001*50##"
+
+    shutter_scs_grp9 = OWNAutomationCommand.set_shutter_level(
+        "#9", 50, gateway=zb_profile
+    )
+    assert str(shutter_scs_grp9) == "*#2*#9*#11#001*50##"
+
+    shutter_zb_override = OWNAutomationCommand.set_shutter_level(
+        "32818401#9", 50, zigbee=False, gateway=zb_profile
+    )
+    assert str(shutter_zb_override) == "*#2*32818401#9*#11#001*50##"
 
 
 def test_golden_corpus_context_free_parse_equivalence() -> None:

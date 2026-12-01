@@ -127,11 +127,24 @@ class OWNMessage:
     _DOOR_ENTRY_SHORT = re.compile(
         r"^\*6\*(?P<what>9)\*?##$"
     )  # *6*9##, *6*9*##
-    # WHO 13 ZigBee USB gateway commands use empty WHERE (*13*12*##..*13*67*##;
-    # openwebnet4j GatewayMgmt, Encyclopedia who-13-integration-gateway/zigbee-network-management.md;
-    # WHAT 61 Identify is excluded as it is always unit-00 product-addressed).
+    # WHO 13 ZigBee USB gateway commands and indications use empty WHERE
+    # (*13*12*##..*13*67*##; openwebnet4j GatewayMgmt, Encyclopedia
+    # who-13-integration-gateway/zigbee-network-management.md; WHAT 61 Identify
+    # is excluded as it is always unit-00 product-addressed).
+    # WHAT {22, 31, 32, 33, 34} are inbound gateway indications on OWNMessage.parse
+    # (and commands on OWNCommand.parse); WHAT {12, 30, 60, 65, 66, 67} are
+    # client-only interface commands.
     _GATEWAY_EMPTY_WHERE = re.compile(
         r"^\*13\*(?P<what>12|22|30|31|32|33|34|60|65|66|67)\*##$"
+    )
+    _GATEWAY_EMPTY_WHERE_EVENT = re.compile(
+        r"^\*13\*(?P<what>22|31|32|33|34)\*##$"
+    )
+    # ZigBee WHO 13 DIM 66 index query (*#13**66*<INDEX>##) uses '*' before
+    # <INDEX> per openwebnet4j GatewayMgmt.requestProductInfo / ownkb:claim:c001958;
+    # empty-WHERE DIM 66 is always a DIMENSION_REQUEST, never a reply/event.
+    _ZIGBEE_DIM66_INDEX_REQUEST = re.compile(
+        r"^\*#13\*\*66\*(?P<index>\d+)##$"
     )
     _STATUS_REQUEST = re.compile(
         r"^\*#(?P<who>\d+)(?:\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*))?##$"
@@ -231,10 +244,19 @@ class OWNMessage:
         elif match := self._GATEWAY_EMPTY_WHERE.match(self._raw):
             self._is_valid_message = True
             self._match = match
-            self._family = "COMMAND"
+            self._what = int(match.group("what"))
+            if isinstance(self, OWNEvent):
+                self._family = "EVENT"
+            elif isinstance(self, OWNCommand):
+                self._family = "COMMAND"
+            else:
+                self._family = (
+                    "EVENT"
+                    if self._what in (22, 31, 32, 33, 34)
+                    else "COMMAND"
+                )
             self._message_type = "STATUS"
             self._who = 13
-            self._what = int(match.group("what"))
             self._where = ""
 
         elif match := self._STATUS_REQUEST.match(self._raw):
@@ -256,6 +278,16 @@ class OWNMessage:
             self._where_param = (match.group("where_param") or "").split("#")[1:]
             self._dimension = int(match.group("dimension"))
             self._dimension_param = (match.group("dimension_param") or "").split("#")[1:]
+
+        elif match := self._ZIGBEE_DIM66_INDEX_REQUEST.match(self._raw):
+            self._is_valid_message = True
+            self._match = match
+            self._family = "REQUEST"
+            self._message_type = "DIMENSION_REQUEST"
+            self._who = 13
+            self._where = ""
+            self._dimension = 66
+            self._dimension_value = [match.group("index")]
 
         elif match := self._DIMENSION_REQUEST_REPLY.match(self._raw):
             self._is_valid_message = True
@@ -319,22 +351,26 @@ class OWNMessage:
         ):
             return OWNSignaling(data)
         if (
+            cls._GATEWAY_EMPTY_WHERE.match(data)
+            and not cls._GATEWAY_EMPTY_WHERE_EVENT.match(data)
+        ) or (
+            cls._ZIGBEE_DIM66_INDEX_REQUEST.match(data)
+            or cls._STATUS_REQUEST.match(data)
+            or cls._DIMENSION_REQUEST.match(data)
+            or cls._DIMENSION_WRITING.match(data)
+        ):
+            return OWNCommand.parse(data, gateway=gateway)
+        if (
             cls._STATUS.match(data)
             or cls._ALARM_EMPTY_WHERE.match(data)
             or cls._DOOR_ENTRY_SHORT.match(data)
+            or cls._GATEWAY_EMPTY_WHERE_EVENT.match(data)
             or cls._DIMENSION_REQUEST_REPLY.match(data)
             or cls._match_hash_value_reply(data)
         ):
             return OWNEvent.parse(
                 data, gateway=gateway, is_status_reply=is_status_reply
             )
-        if (
-            cls._GATEWAY_EMPTY_WHERE.match(data)
-            or cls._STATUS_REQUEST.match(data)
-            or cls._DIMENSION_REQUEST.match(data)
-            or cls._DIMENSION_WRITING.match(data)
-        ):
-            return OWNCommand.parse(data, gateway=gateway)
         return None
 
     @property
@@ -508,9 +544,21 @@ class OWNMessage:
     def _interface_log_text(self) -> str:
         return f" on interface {self.interface}" if self.interface is not None else ""
 
+    def _has_malformed_zigbee_where(self) -> bool:
+        if self._who not in (1, 2, 13) or not _has_zigbee_context(self._gateway):
+            return False
+        _, rem_where_params = self._interface_and_where_params()
+        return (
+            bool(rem_where_params)
+            and rem_where_params[-1] == "9"
+            and not self.is_zigbee
+        )
+
     @property
     def is_general(self) -> bool:
         if self.who == 1 or self.who == 2:
+            if self._has_malformed_zigbee_where():
+                return False
             if self.is_zigbee:
                 return self._where == "0" and self.zigbee_unit in (None, "00")
             return self._where == "0"
@@ -519,13 +567,15 @@ class OWNMessage:
     @property
     def is_group(self) -> bool:
         if self.who == 1 or self.who == 2:
+            if self._has_malformed_zigbee_where():
+                return False
             return self._where is not None and self._where.startswith("#")
         return False
 
     @property
     def is_area(self) -> bool:
         if self.who == 1 or self.who == 2:
-            if self.is_zigbee:
+            if self.is_zigbee or self._has_malformed_zigbee_where():
                 return False
             try:
                 return (
@@ -561,8 +611,14 @@ class OWNMessage:
         w = self._where
         if w is None:
             return None
-        # Unicast: <1..10-digit ADDR><2-digit UNIT>#9 (min 3 digits before #9)
-        if 3 <= len(w) <= 12 and w.isascii() and w.isdigit() and self._where_param == ["9"]:
+        # Unicast: <1..10-digit ADDR (1..4294967295)><2-digit UNIT>#9
+        if (
+            3 <= len(w) <= 12
+            and w.isascii()
+            and w.isdigit()
+            and self._where_param == ["9"]
+            and 1 <= int(w[:-2]) <= 4294967295
+        ):
             return f"{w}#9", w[:-2], w[-2:]
         # Broadcast: 0#<2-digit UNIT>#9 or bare 0#9
         if w == "0":
@@ -576,10 +632,11 @@ class OWNMessage:
                 and self._where_param[1] == "9"
             ):
                 return f"0#{self._where_param[0]}#9", None, self._where_param[0]
-        # Group: #<1..65535>#9 (excluded when _where_param is empty, e.g. SCS *1*1*#9##)
+        # Group: #<1..65535>#9 without leading zero (excluded when _where_param is empty, e.g. SCS *1*1*#9##)
         if (
             w.startswith("#")
             and len(w) > 1
+            and w[1] != "0"
             and w[1:].isascii()
             and w[1:].isdigit()
             and 1 <= int(w[1:]) <= 65535

@@ -477,7 +477,7 @@ class OWNLightingEvent(OWNEvent):
                 if self._brightness is not None:
                     # Some gateways omit the transition speed in the reply.
                     self._transition = _int_field(values, 1)
-                    if self._transition is not None:
+                    if self._transition is not None and not self.is_zigbee:
                         self._is_coarse_dimmer = (
                             self._transition == DIMMER_SPEED_COARSE_ONLY
                         )
@@ -495,7 +495,7 @@ class OWNLightingEvent(OWNEvent):
                     self._status_level = self._brightness
                     self._status_speed = _int_field(values, 1)
                     self._transition = self._status_speed
-                    if self._transition is not None:
+                    if self._transition is not None and not self.is_zigbee:
                         self._is_coarse_dimmer = (
                             self._transition == DIMMER_SPEED_COARSE_ONLY
                         )
@@ -629,7 +629,12 @@ class OWNLightingEvent(OWNEvent):
         ``None`` on ``WHAT 1`` because an On/Off ZigBee switch also answers
         ``*#1*WHERE#9##`` with ``*1*1*WHERE#9##``.
         """
-        if not self.is_zigbee or self._state is None:
+        if (
+            not self.is_zigbee
+            or self._dimension is not None
+            or self._what_param
+            or self._state is None
+        ):
             return None
         if self._state in ZIGBEE_PRESET_TO_PERCENT:
             return ZIGBEE_PRESET_TO_PERCENT[self._state]
@@ -845,7 +850,13 @@ def _check_speed(speed: int | None) -> int | None:
 class OWNLightingCommand(OWNCommand):
     def __init__(self, data: str) -> None:
         super().__init__(data)
-        self._is_coarse_dimmer: bool = False
+        self._is_zigbee_coarse: bool = bool(
+            self._dimension is None
+            and self._what is not None
+            and 2 <= self._what <= 10
+            and self.is_zigbee
+        )
+        self._is_coarse_dimmer: bool = self._is_zigbee_coarse
 
     @property
     def is_coarse_dimmer(self) -> bool:
@@ -869,7 +880,9 @@ class OWNLightingCommand(OWNCommand):
                 return None
             if 100 <= raw <= 200:
                 return raw - 100
-        if self._what is not None and 2 <= self._what <= 10:
+        if self._dimension is None and self._what is not None and 2 <= self._what <= 10:
+            if self._is_zigbee_coarse or self.is_zigbee:
+                return ZIGBEE_PRESET_TO_PERCENT[self._what]
             full_where = (
                 f"{self._where}#{'#'.join(self._where_param)}"
                 if self._where and self._where_param
@@ -1198,6 +1211,7 @@ class OWNLightingCommand(OWNCommand):
                 where, percent_to_zigbee_brightness_preset(int(_level))
             )
             cmd._is_coarse_dimmer = True
+            cmd._is_zigbee_coarse = True
             cmd._gateway = eff_gateway
             return cmd
 
