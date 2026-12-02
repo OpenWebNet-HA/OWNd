@@ -31,7 +31,7 @@ Every other source (`legrand-spec`, `encyclopedia`, `openwebnet4j`, `public-read
 2. Any new physical bus trace added to `MyHOME/tests/fixtures/` is checked by `tools/golden/check_trace_shape_coverage.py` so no novel protocol shape can land in a trace without a corresponding Golden Corpus fixture.
 3. Newly staged `MyHOME` fixtures are promoted upstream to `OWNd` via `python scripts/sync_golden_corpus.py --to-ownd` and pulled downstream via `python scripts/sync_golden_corpus.py --from-ownd`.
 
-## Supported Subsystems Catalog (452 Fixtures)
+## Supported Subsystems Catalog (466 Fixtures)
 
 > Frames marked `community-plant-capture` come from real installations contributed by users. They are the only authority for behaviour the official PDFs leave undefined, and they are kept verbatim except where a fixture note records a deliberate substitution.
 
@@ -56,6 +56,7 @@ Every other source (`legrand-spec`, `encyclopedia`, `openwebnet4j`, `public-read
 - **WHO=25 CEN+ / Dry Contacts (`who25_cen_plus.yaml`, 11 fixtures)**: CEN+ short press, hold start, hold repeat, and release (`*25*21..24#PUSHBUTTON*2OBJECT##`, captured on MH201), ScenarioPlus ON / OFF via `OWNScenarioPlusCommand` (`*25*11#0*11##`, `*25*12*131##`), a probe-only status request (`*#25*21##`, NACK on an F461 and on an MH200), and H4890 dry-contact events (`*25*31#1*339##`).
 - **WHO=1001 Lighting & Automation Diagnostics (`who1001_lighting_diag.yaml`, 7 fixtures)**: 24-bit Dimension 7 (`*#1001*0*7*111111111111111101101111##`) and Dimension 11 (`*#1001*74*11*111110111111111111110111##`) actuator autodiagnostic bitmasks, Dimension 1 object model, Dimension 2 firmware version, Dimension 13 device ID, and a probe-only general status request (`*#1001*0##`, NACK on an F461).
 - **WHO=1004 Thermoregulation Diagnostics (`who1004_thermo_diag.yaml`, 9 fixtures)**: Central unit (`#0`), probe (`66`), and zone (`#66`) 24-bit diagnostic bitmasks (`Dimension 7`, `Dimension 11`), 16-bit zone failure/diagnostic masks (`Dimension 20`, `Dimension 21`, `Dimension 22`), Dimension 23 fault counter request (`*#1004*#0*23##`), and a probe-only status inquiry (`*#1004*2##`, NACK on an F461).
+- **OpenZigBee (`who99_openzigbee.yaml`, 14 fixtures)**: Context-gated `"context": "zigbee"` fixtures for BTicino `3578` / Legrand `088328` USB OpenZigBee interfaces covering `*#*6##` BUSY NACK, `#9` unicast (`10000101#9`), unit broadcast (`0#01#9`), bare broadcast (`0#9`), and group (`#25#9`) addressing, ZigBee `WHO=1` 10-step dimmer preset builder (`set_brightness`), `WHO=2` `DIMENSION 11` shutter position writes without SCS `#001` priority (`*#2*10000201#9*#11*50##`), `WHO=13` supervisor enable (`*13*66*##`) and empty-`WHERE` join indications (`*13*33*##`), 8-octet `DIMENSION 12` IEEE EUI-64 identity, `DIMENSION 16` coordinator firmware, and `DIMENSION 66` index queries and online/offline/unit-`00` replies.
 
 ## Directory Structure
 
@@ -88,6 +89,7 @@ tests/golden/
     who25_cen_plus.yaml         # WHO=25 CEN+ & Dry Contacts
     who1001_lighting_diag.yaml  # WHO=1001 Lighting/Automation Autodiagnostics
     who1004_thermo_diag.yaml    # WHO=1004 Thermoregulation Autodiagnostics
+    who99_openzigbee.yaml       # OpenZigBee (#9 context-gated WHO 1/2/13 & signaling)
 tools/golden/
   validate_corpus.py            # Corpus schema validator (--check supported)
 tests/

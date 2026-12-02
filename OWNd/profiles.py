@@ -15,6 +15,7 @@ WHO_DOOR_ENTRY = 6
 WHO_LOCK = 8
 WHO_INTERCOM = 8
 WHO_AUXILIARY = 9
+WHO_GATEWAY = 13
 WHO_CEN = 15
 WHO_SOUND = 16
 WHO_SCENARIO = 17
@@ -122,9 +123,13 @@ class GatewayProfile:
     # True when firmware ships ForceHMAC=1 and rejects legacy OPEN fallback for
     # remote non-whitelisted clients (MyHomeServer1, 3488, F460, F461).
     forces_hmac: bool = field(default=False, kw_only=True)
+    # Transport mechanism ("tcp" or "serial") and protocol address family ("scs" or "zigbee").
+    transport_type: str = field(default="tcp", kw_only=True)
+    address_family: str = field(default="scs", kw_only=True)
     # Serial baud rate for direct UART/USB interfaces (default_port == 0), e.g.
-    # 115200 bps 8N1 on L4686SDK; None for TCP/IP Ethernet gateways.
+    # 115200 bps 8N1 on L4686SDK or 19200 bps 8N1 on 3578; None for TCP/IP Ethernet gateways.
     default_baudrate: int | None = field(default=None, kw_only=True)
+    command_session_idle_timeout: float | None = field(default=None, kw_only=True)
     # True when WHO 2 UP/DOWN (*2*1/*2*2) emits a pre-move STOP (12 0A / *2*0*)
     # before the move command; False when the firmware sends only the move frame.
     emits_cover_pre_move_stop: bool | None = field(default=None, kw_only=True)
@@ -178,7 +183,7 @@ class GatewayProfile:
     @property
     def keepalive_summary(self) -> str:
         """Formatted keepalive interval string."""
-        if self.default_port == 0:
+        if self.default_port == 0 or self.transport_type == "serial":
             return "N/A (serial)"
         if self.event_keepalive_interval is not None:
             return f"{int(self.event_keepalive_interval)} s"
@@ -1121,6 +1126,7 @@ class L4686SDKProfile(GatewayProfile):
         super().__init__(
             model_name="L4686SDK",
             default_port=0,
+            transport_type="serial",
             default_baudrate=115200,
             requires_password=False,
             supports_hmac=False,
@@ -1147,6 +1153,43 @@ class L4686SDKProfile(GatewayProfile):
         )
 
 
+class Legrand3578Profile(GatewayProfile):
+    """BTicino 3578 / Legrand 088328 USB OpenZigBee gateway.
+
+    Serial parameters (19200 8N1) per ownkb:claim:c000652 and openwebnet4j
+    USBConnector; b1 WHO scope {1, 2, 13} matches openwebnet4j WhereZigBee
+    (Lighting, Automation, GatewayMgmt). Separating transport_type='serial'
+    from address_family='zigbee' preserves a clean path for wired SCS serial
+    interfaces such as L4686SDK (transport_type='serial', address_family='scs').
+    """
+
+    def __init__(
+        self,
+        firmware_version: str | tuple[int, ...] | list[int] | None = None,
+    ) -> None:
+        if not firmware_version:
+            fw_str = None
+        elif isinstance(firmware_version, (list, tuple)):
+            fw_str = ".".join(str(p) for p in firmware_version)
+        else:
+            fw_str = str(firmware_version)
+        super().__init__(
+            model_name="3578",
+            default_port=0,
+            requires_password=False,
+            recommended_transition_mode="hardware",
+            supports_energy_instant_power=False,
+            supports_audio=False,
+            supported_who=(WHO_LIGHTING, WHO_AUTOMATION, WHO_GATEWAY),
+            extra_features=("USB/Serial 19200 8N1", "ZigBee #9 addressing"),
+            transport_type="serial",
+            address_family="zigbee",
+            default_baudrate=19200,
+            command_session_idle_timeout=None,
+            firmware_version=fw_str,
+        )
+
+
 class GenericGatewayProfile(GatewayProfile):
     def __init__(self, model_name: str = "Generic") -> None:
         super().__init__(model_name=model_name)
@@ -1156,6 +1199,7 @@ _GENERIC = GenericGatewayProfile()
 
 _PROFILES = {
     "3488": Bticino3488Profile(),
+    "3578": Legrand3578Profile(),
     "f450": F450Profile(),
     "f452": F452Profile(),
     "f452v": F452VProfile(),
@@ -1196,6 +1240,7 @@ CANONICAL_PROFILE_ORDER = (
     "mh200",
     "mh200n",
     "l4686sdk",
+    "3578",
 )
 
 
@@ -1206,6 +1251,14 @@ def canonical_profiles() -> tuple[GatewayProfile, ...]:
 CANONICAL_PROFILES: tuple[GatewayProfile, ...] = canonical_profiles()
 
 _ALIASES = {
+    "088328": "3578",
+    "003578": "3578",
+    "03578": "3578",
+    "bticino3578": "3578",
+    "legrand3578": "3578",
+    "legrand088328": "3578",
+    "openzigbee": "3578",
+    "zigbee": "3578",
     "mhs1": "myhomeserver1",
     "am4890": "h4890",
     "hw4890": "h4890",
@@ -1295,6 +1348,8 @@ def get_gateway_profile(
         return GenericGatewayProfile(model_name=model_name)
 
     normalized = _ALIASES.get(normalized, normalized)
+    if normalized == "3578":
+        return Legrand3578Profile(firmware_version=firmware_version)
     if normalized == "f453av":
         return F453AVProfile(firmware_version=firmware_version)
     if normalized == "h4684":

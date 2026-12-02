@@ -28,7 +28,7 @@ It powers the [Home Assistant MyHOME integration](https://github.com/OpenWebNet-
 - **Strongly Typed CEN / CEN+ Command Builders (P2)**: Dedicated fluent builders (`OWNCenCommand`, `OWNCenPlusCommand`) with strict OpenWebNet golden corpus frame parity for short press, start pressure, still held, and release actions on pushbuttons.
 - **Thermoregulation Central Unit Coordination (P4)**: Dedicated builder support for 3550 (`#0`) and 4695 (`#0#1`) central units (`OWNHeatingCommand.set_central_mode`, `set_central_temperature`, `set_central_program`, `set_central_scenario`, `set_central_weekend`, `set_central_holiday`, `set_holiday_end_date`, `set_holiday_end_time`), enabling master heating/cooling state distribution.
 - **DALI Tunable White & Color Temperature**: Built-in support for DALI DT8 ballasts (F429 / F461) with Dimension 14 color temperature encoding and bidirectional Kelvin/mireds conversion.
-- **OpenWebNet Golden Corpus Validation**: Cross-checked and validated against the community OpenWebNet Golden Corpus (452 frame fixtures, 346 of them captured on community plants) ensuring exact frame encodings, dimensions, and edge cases.
+- **OpenWebNet Golden Corpus Validation**: Cross-checked and validated against the community OpenWebNet Golden Corpus (466 frame fixtures, 346 of them captured on community plants) ensuring exact frame encodings, dimensions, and edge cases.
 - **Serial & USB Dongle Support**: Built-in single-channel serial transport (`AsyncSerialTransport`) for the Legrand 3578 USB/ZigBee interface with in-band event and command-reply demultiplexing.
 - **Connection Resilience**:
   - Fail-closed SHA-1 and HMAC-SHA2 gateway authentication with constant-time signature verification.
@@ -36,7 +36,7 @@ It powers the [Home Assistant MyHOME integration](https://github.com/OpenWebNet-
   - Periodic application-level keepalives and passive watchdogs.
   - Non-blocking bounded timeouts on handshakes and commands to prevent event loop stalls.
   - Multi-frame response collection for large bus status sweeps (up to 256 frames).
-- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, 3488, F450, F452, F452V, F453, F453AV, F454, F455, F459, F460, F461, H4684, H4890, MH202, MH201, MH200, MH200N, L4686SDK, and conservative generic fallbacks).
+- **Declarative Hardware Profiles**: Tailored queue pacing, session concurrency, and subsystem limits for known Legrand/BTicino hardware (MyHomeServer1, 3488, F450, F452, F452V, F453, F453AV, F454, F455, F459, F460, F461, H4684, H4890, MH202, MH201, MH200, MH200N, L4686SDK, 3578, and conservative generic fallbacks).
 - **Modern Python & Strict 100% Test Coverage**: Designed for Python **3.11+**, tested continuously against Python 3.11, 3.12, 3.13, and 3.14 with strict **100.0% line coverage** unconditionally enforced across all core modules.
 
 ---
@@ -57,10 +57,7 @@ pip install --pre OWNd
 
 ### Optional Extras
 
-- **Serial / USB support** (required for Legrand 3578 USB dongles):
-  ```bash
-  pip install "OWNd[serial]"
-  ```
+- **Serial / USB support** (for BTicino 3578 / Legrand 088328 USB dongles via `serialx`): included by default in `pip install OWNd`; `"OWNd[serial]"` is kept as a backward-compatible alias.
 - **Development & test suite**:
   ```bash
   pip install "OWNd[test]"
@@ -121,6 +118,7 @@ Gateways have varying processing limitations, socket budgets, and pacing require
 | **MH200** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
 | **MH200N** | 1 session | 150 ms | 90 s | Safe pacing, Legacy password auth, Sound system (WHO 16), Burglar alarm (WHO 5) |
 | **L4686SDK** | 1 session | 50 ms | N/A (serial) | Native transitions, Extended frames, Sound system (WHO 16), USB/RS-232 serial (no TCP/WHO 99) |
+| **3578** | 1 session | 50 ms | N/A (serial) | USB/Serial 19200 8N1, ZigBee #9 addressing |
 | **Generic Gateway** | 1 session | 50 ms | OS TCP only | Conservative fallback |
 <!-- END_GATEWAY_PROFILES_TABLE -->
 
@@ -210,7 +208,7 @@ async def main():
 asyncio.run(main())
 ```
 
-### 3. Serial / USB Dongle (Legrand 3578)
+### 3. Serial / USB Dongle (BTicino 3578 / Legrand 088328)
 
 ```python
 import asyncio
@@ -220,9 +218,9 @@ async def main():
     transport = AsyncSerialTransport(port="/dev/ttyUSB0")
     transport.register_listener(lambda msg: print(f"Serial Inbound: {msg}"))
 
-    await transport.connect()
-    # Send OpenWebNet frame over serial
-    await transport.send("*1*1*12##")
+    if await transport.connect():
+        # Send OpenZigBee frame over serial (unicast unit 01 on node 123456)
+        await transport.send("*1*1*12345601#9##")
 
     await asyncio.sleep(5)
     await transport.disconnect()
@@ -303,7 +301,7 @@ Clone the repository and install development dependencies:
 ```bash
 git clone https://github.com/OpenWebNet-HA/OWNd.git
 cd OWNd
-pip install -e ".[test,serial]" ruff mypy
+pip install -e ".[test]" ruff mypy
 ```
 
 ### Running Tests
@@ -361,7 +359,7 @@ OWNd maintains an automated test suite with strict **100.0% line coverage** veri
 | [`OWNd/message/load.py`](OWNd/message/load.py) | **100%** | WHO 3: Load control, priority forcing, and central-unit measurement events/commands |
 | [`OWNd/message/scenario.py`](OWNd/message/scenario.py) | **100%** | WHO 0, WHO 9, WHO 17: Scenario activation, auxiliary commands, and MH200/MH202 scenes |
 | [`OWNd/message/sound.py`](OWNd/message/sound.py) | **100%** | WHO 16 & WHO 22: Sound system, advanced sound diffusion, F441 matrix routing and paging |
-| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 19 canonical hardware profiles |
+| [`OWNd/profiles.py`](OWNd/profiles.py) | **100%** | Declarative hardware gateway models across 20 canonical hardware profiles |
 | [`OWNd/transport/__init__.py`](OWNd/transport/__init__.py) | **100%** | Transport subpackage exports |
 | [`OWNd/transport/base.py`](OWNd/transport/base.py) | **100%** | Abstract transport layer and event listener notification contracts |
 | [`OWNd/transport/serial.py`](OWNd/transport/serial.py) | **100%** | Async Serial/USB transport for Legrand 3578 interface with in-band demux |
