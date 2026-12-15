@@ -83,26 +83,46 @@ def _firmware_string(version: _FirmwareVersion) -> str | None:
     return text
 
 
-class _CentralFlags(TypedDict):
+class _ThermoFlags(TypedDict):
+    thermo_generation: str | None
     supports_central_season_commands: bool | None
     supports_four_zone_central: bool | None
     has_four_zone_c1_program_offset_quirk: bool | None
 
 
-def _central_flags(
-    firmware: str | None,
-    verified: str,
-    *,
-    season: bool,
-    four_zone: bool,
-    c1_offset: bool | None,
-) -> _CentralFlags:
-    """Use the oracle build as the model default, never extrapolate to another build."""
-    matched = firmware is None or firmware == verified
+# Central unit behaviour of each WHO 4 translator generation, as (season
+# commands, #0#C addressing, QUIRK-10 offset). It is measured on the
+# own-firmware-oracle images (findings/bt-termo.md) and is the default for every
+# firmware of a model, unless captures show that a release changed the translator.
+# None means unmeasured.
+_THERMO_GENERATION_CENTRAL_FLAGS: dict[
+    str | None, tuple[bool | None, bool | None, bool | None]
+] = {
+    "A": (False, False, False),
+    "B": (True, True, False),
+    "C": (True, True, False),
+    "C-coso": (True, True, True),
+    "D": (True, True, True),
+    "bare-metal": (True, True, None),
+    None: (None, None, None),
+}
+
+
+def _central_flags_for_generation(
+    generation: str | None, *, c1_offset: bool | None = None
+) -> _ThermoFlags:
+    """Return ``generation`` together with the central unit flags that follow from it.
+
+    ``c1_offset`` is for a bare-metal firmware whose inbound C1 frames were replayed.
+    """
+    season, four_zone, generation_offset = _THERMO_GENERATION_CENTRAL_FLAGS[generation]
     return {
-        "supports_central_season_commands": season if matched else None,
-        "supports_four_zone_central": four_zone if matched else None,
-        "has_four_zone_c1_program_offset_quirk": c1_offset if matched else None,
+        "thermo_generation": generation,
+        "supports_central_season_commands": season,
+        "supports_four_zone_central": four_zone,
+        "has_four_zone_c1_program_offset_quirk": (
+            generation_offset if c1_offset is None else c1_offset
+        ),
     }
 
 
@@ -152,6 +172,10 @@ class GatewayProfile:
     supports_heating_actuator_status: bool | None = None
     supports_heating_humidity_request: bool | None = None
     supports_interface_zone_requests: bool | None = None
+    # WHO 4 translator generation, as ``thermo.generation`` in the
+    # own-firmware-oracle catalog: "A", "B", "C", "C-coso", "D" or "bare-metal".
+    # None means unmeasured. The three central unit flags below follow from it.
+    thermo_generation: str | None = field(default=None, kw_only=True)
     # own-firmware-oracle: thermo-central-mode and thermo-four-zone-central.
     # Whether *4*{0,1,103,203}*#0## reaches SCS, irrespective of the ACK.
     supports_central_season_commands: bool | None = field(default=None, kw_only=True)
@@ -323,12 +347,23 @@ _DEFAULT_WITHOUT_CEN_PLUS = tuple(
 # plant depends on local bt_multi configuration (no longer stripped in MyHOME#1039).
 _WITHOUT_WHO16 = (WHO_SOUND,)
 
-# Firmware at which Legrand documents CEN+ on the F453AV (WHO 25 p. 13).
+# Firmware at which Legrand documents CEN+ on the F453AV (WHO 25 p. 13). No source
+# ties its WHO 4 translator to a release, so that stays Gen B on every firmware.
 _F453AV_CEN_PLUS_FIRMWARE = (2, 1, 7)
 
 # Firmware generation at which physical H/L4684 captures show WHO 22 (bt_multi)
 # alongside WHO 16 (MyHOME#466 comment 6398442412: FW 6.0.11, distro 6.0.0).
+# WHO 4 is no longer Gen A there: 6.0.11 answers *#4*Z*11## and reports DIM 20,
+# which both Gen A images drop. Without a 6.x image or a capture of its central
+# unit frames, the WHO 4 generation is unmeasured from this firmware on.
 _H4684_WHO22_FIRMWARE = (6, 0, 0)
+
+# Firmware from which the F454 runs the Gen C WHO 4 translator of its 2.0.51 image.
+# The physical 1.0.34 (MyHOME#629, #697) behaves as Gen B: it refuses the
+# plain-zone writes *#4*Z*#14*T*M## and *4*303*Z## that 2.0.51 forwards, yet keeps
+# #0#1 apart from #0, unlike Gen A. This is inferred from captures: there is no
+# 1.x image, and the releases between 1.0.34 and 2.0.50 are unmeasured.
+_F454_GEN_C_FIRMWARE = (2, 0, 0)
 
 
 class F450Profile(GatewayProfile):
@@ -360,9 +395,7 @@ class F450Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.0.10", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("C"),
             supported_who=(WHO_HEATING,),
             extra_features=("BACnet/HVAC only (WHO 4 + 13/10xx)",),
         )
@@ -454,9 +487,7 @@ class F453Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "1.1.0", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("B"),
             supported_who=(
                 *DEFAULT_SUPPORTED_WHO,
                 WHO_ALARM,
@@ -509,9 +540,7 @@ class F453AVProfile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "3.0.14", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("B"),
             supported_who=(*base_who, WHO_ALARM, WHO_DOOR_ENTRY, WHO_LOCK),
             extra_features=() if has_cen_plus else ("CEN+ documented from FW 2.1.7",),
             emits_cover_pre_move_stop=True,
@@ -532,10 +561,17 @@ class F454Profile(GatewayProfile):
     YAML), Gen 2a ``bt_vct`` (bidirectional WHO 8 only, no WHO 6), ``bt_difson``
     (WHO 16), ``bt_multi`` (WHO 22), and Gen 2B ``bt_supervisione`` (WHO 18;
     reply-form frames parsed as READs). No ``bt_taskmanager`` (WHO 17 absent).
+
+    Firmware 1.x behaves as WHO 4 Gen B (inferred, see ``_F454_GEN_C_FIRMWARE``).
+    Both generations have the same central unit flags.
     """
 
     def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
         fw_str = _firmware_string(firmware_version)
+        # (0, 0, 0) is an unknown firmware and keeps the model default.
+        is_firmware_1 = (
+            (0, 0, 0) < parse_firmware_version(fw_str) < _F454_GEN_C_FIRMWARE
+        )
         super().__init__(
             model_name="F454",
             firmware_version=fw_str,
@@ -552,9 +588,7 @@ class F454Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.0.51", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("B" if is_firmware_1 else "C"),
             supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
             emits_cover_pre_move_stop=True,
         )
@@ -602,9 +636,7 @@ class F455Profile(GatewayProfile):
             supports_general_heating_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "1.1.2", season=True, four_zone=True, c1_offset=None
-            ),
+            **_central_flags_for_generation("bare-metal"),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -656,9 +688,7 @@ class F459Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.1.5", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("C"),
             supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
             emits_cover_pre_move_stop=True,
         )
@@ -699,9 +729,7 @@ class F460Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.0.12", season=True, four_zone=True, c1_offset=True
-            ),
+            **_central_flags_for_generation("D"),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -758,9 +786,7 @@ class F461Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.0.11", season=True, four_zone=True, c1_offset=True
-            ),
+            **_central_flags_for_generation("D"),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -815,9 +841,7 @@ class MH200Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.1.2", season=False, four_zone=False, c1_offset=False
-            ),
+            **_central_flags_for_generation("A"),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -881,9 +905,7 @@ class MH200NProfile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "1.1.8", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("B"),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -942,9 +964,7 @@ class MH201Profile(GatewayProfile):
             supports_general_heating_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "3.6.44", season=True, four_zone=True, c1_offset=None
-            ),
+            **_central_flags_for_generation("bare-metal"),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -1001,9 +1021,7 @@ class MH202Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "1.0.24", season=True, four_zone=True, c1_offset=True
-            ),
+            **_central_flags_for_generation("C-coso"),
             supported_who=(
                 *DEFAULT_SUPPORTED_WHO,
                 WHO_ALARM,
@@ -1062,6 +1080,8 @@ class H4684Profile(GatewayProfile):
        - Adds ``bt_multi`` (WHO 22) alongside ``bt_difson`` (WHO 16),
          ``bt_alarm`` (WHO 5), and ``bt_vct`` (WHO 6). Firmware below 6.0.0 or
          unknown firmware conservatively omits WHO 22.
+       - Its WHO 4 translator is not Gen A and is unmeasured, so
+         ``thermo_generation`` and the central unit flags are ``None``.
     """
 
     def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
@@ -1078,7 +1098,8 @@ class H4684Profile(GatewayProfile):
             WHO_CEN,
             WHO_SOUND,
         )
-        has_who22 = (
+        # An unknown firmware parses as (0, 0, 0) and keeps the 2.x defaults.
+        is_firmware_6 = (
             parse_firmware_version(fw_str) >= _H4684_WHO22_FIRMWARE
         )
         super().__init__(
@@ -1091,11 +1112,9 @@ class H4684Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.0.54", season=False, four_zone=False, c1_offset=False
-            ),
+            **_central_flags_for_generation(None if is_firmware_6 else "A"),
             supported_who=(
-                (*base_who, WHO_SOUND_DIFFUSION) if has_who22 else base_who
+                (*base_who, WHO_SOUND_DIFFUSION) if is_firmware_6 else base_who
             ),
             emits_cover_pre_move_stop=True,
             rx_only_who=(WHO_LOCK, WHO_AUXILIARY),
@@ -1139,9 +1158,7 @@ class MyHomeServer1Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "2.82.6", season=True, four_zone=True, c1_offset=True
-            ),
+            **_central_flags_for_generation("D"),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -1199,9 +1216,7 @@ class Bticino3488Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "3.2.5", season=True, four_zone=True, c1_offset=True
-            ),
+            **_central_flags_for_generation("D"),
             supported_who=(
                 *tuple(
                     w
@@ -1248,9 +1263,7 @@ class L4686SDKProfile(GatewayProfile):
             supports_who4_command_injection=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
-            **_central_flags(
-                fw_str, "1.20.1", season=True, four_zone=True, c1_offset=False
-            ),
+            **_central_flags_for_generation("bare-metal", c1_offset=False),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -1276,16 +1289,8 @@ class Legrand3578Profile(GatewayProfile):
     interfaces such as L4686SDK (transport_type='serial', address_family='scs').
     """
 
-    def __init__(
-        self,
-        firmware_version: str | tuple[int, ...] | list[int] | None = None,
-    ) -> None:
-        if not firmware_version:
-            fw_str = None
-        elif isinstance(firmware_version, (list, tuple)):
-            fw_str = ".".join(str(p) for p in firmware_version)
-        else:
-            fw_str = str(firmware_version)
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="3578",
             default_port=0,

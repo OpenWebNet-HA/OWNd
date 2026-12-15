@@ -70,6 +70,7 @@ def test_legrand_3578_profile_and_aliases() -> None:
 
     assert Legrand3578Profile((1, 2, 4)).firmware_version == "1.2.4"
     assert Legrand3578Profile("1.2.3").firmware_version == "1.2.3"
+    assert Legrand3578Profile("010203").firmware_version == "1.2.3"
     assert Legrand3578Profile("").firmware_version is None
 
     for alias in (

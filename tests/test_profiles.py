@@ -746,75 +746,168 @@ def test_h4684_profile_firmware_gated_who22() -> None:
     assert fw6_tuple.supports_who(WHO_SOUND_DIFFUSION) is True
 
 
+def _central_capabilities(profile: GatewayProfile) -> tuple[str | bool | None, ...]:
+    """WHO 4 generation, season commands, #0#C addressing and QUIRK-10 offset."""
+    return (
+        profile.thermo_generation,
+        profile.supports_central_season_commands,
+        profile.supports_four_zone_central,
+        profile.has_four_zone_c1_program_offset_quirk,
+    )
+
+
+# own-firmware-oracle findings/bt-termo.md, thermo-central-mode and
+# thermo-four-zone-central.
+GEN_A = ("A", False, False, False)
+GEN_B = ("B", True, True, False)
+GEN_C = ("C", True, True, False)
+GEN_C_COSO = ("C-coso", True, True, True)
+GEN_D = ("D", True, True, True)
+BARE_METAL = ("bare-metal", True, True, None)
+BARE_METAL_C1_REPLAYED = ("bare-metal", True, True, False)
+UNMEASURED = (None, None, None, None)
+
+
 @pytest.mark.parametrize(
-    ("model", "code", "season", "four_zone", "offset"),
+    ("model", "code", "expected"),
     [
-        ("H4684", "020054", False, False, False),
-        ("MH200", "020102", False, False, False),
-        ("F453", "010100", True, True, False),
-        ("F453AV", "030014", True, True, False),
-        ("MH200N", "010108", True, True, False),
-        ("F450", "020010", True, True, False),
-        ("F454", "020051", True, True, False),
-        ("F459", "020105", True, True, False),
-        ("MH202", "010024", True, True, True),
-        ("F460", "020012", True, True, True),
-        ("F461", "020011", True, True, True),
-        ("MyHomeServer1", "028206", True, True, True),
-        ("3488", "030205", True, True, True),
-        ("F455", "010102", True, True, None),
-        ("MH201", "030644", True, True, None),
-        ("L4686SDK", "012001", True, True, False),
+        ("H4684", "020054", GEN_A),
+        ("MH200", "020102", GEN_A),
+        ("F453", "010100", GEN_B),
+        ("F453AV", "030014", GEN_B),
+        ("MH200N", "010108", GEN_B),
+        ("F450", "020010", GEN_C),
+        ("F454", "020051", GEN_C),
+        ("F459", "020105", GEN_C),
+        ("MH202", "010024", GEN_C_COSO),
+        ("F460", "020012", GEN_D),
+        ("F461", "020011", GEN_D),
+        ("MyHomeServer1", "028206", GEN_D),
+        ("3488", "030205", GEN_D),
+        ("F455", "010102", BARE_METAL),
+        ("MH201", "030644", BARE_METAL),
+        ("L4686SDK", "012001", BARE_METAL_C1_REPLAYED),
     ],
 )
-def test_central_capabilities_for_verified_build_and_model_default(
-    model: str, code: str, season: bool, four_zone: bool, offset: bool | None
+def test_thermo_generation_of_emulated_builds_and_model_defaults(
+    model: str, code: str, expected: tuple[str | bool | None, ...]
 ) -> None:
-    """WHO 4 oracle suites and QUIRK-10 in findings/bt-termo.md."""
+    """The catalogued image and a model without a known firmware agree."""
     parts = tuple(int(code[i : i + 2]) for i in (0, 2, 4))
     dotted = ".".join(map(str, parts))
     for version in (None, code, dotted, parts, list(parts)):
         profile = get_gateway_profile(model, version)
         assert profile.firmware_version == (dotted if version else None)
-        assert profile.supports_central_season_commands is season
-        assert profile.supports_four_zone_central is four_zone
-        assert profile.has_four_zone_c1_program_offset_quirk is offset
-
-
-@pytest.mark.parametrize("model", ["F452", "F452V", "H4890", "Generic", None])
-def test_unmeasured_central_capabilities(model: str | None) -> None:
-    profile = get_gateway_profile(model)
-    assert profile.supports_central_season_commands is None
-    assert profile.supports_four_zone_central is None
-    assert profile.has_four_zone_c1_program_offset_quirk is None
+        assert _central_capabilities(profile) == expected
 
 
 @pytest.mark.parametrize(
-    ("model", "firmware"),
+    ("model", "firmware", "expected"),
     [
-        ("H/L4684", "6.0.11"),
-        ("F461", "9.9.9"),
-        ("F461", "unknown"),
-        ("MHS1", "3.87.13"),
-        ("F453", "2.0.10"),
-        ("573992", "2.1.7"),
-        ("F455", "1.0.76"),
-        ("MH201", "3.3.6"),
+        # Reported by physical gateways (MyHOME tests/fixtures).
+        ("MHS1", "2.87.13", GEN_D),
+        ("MHS1", "3.87.13", GEN_D),
+        ("MH200", "2.1.0", GEN_A),
+        ("MH202", "1.0.21", GEN_C_COSO),
+        ("F453", "2.0.10", GEN_B),
+        ("F455", "1.0.76", BARE_METAL),
+        ("F455", "1.0.86", BARE_METAL),
+        ("MH201", "3.3.6", BARE_METAL),
+        ("MH201", "3.6.27", BARE_METAL),
+        ("MH201", "3.6.43", BARE_METAL),
+        # Listed by Legrand for WHO 25 only (WHO_25.pdf p. 13).
+        ("F453AV", "1.0.19", GEN_B),
+        ("573992", "2.1.7", GEN_B),
+        # Neither emulated nor captured.
+        ("F461", "2.0.12", GEN_D),
+        ("F461", "9.9.9", GEN_D),
+        ("L4686SDK", "9.9.9", BARE_METAL_C1_REPLAYED),
     ],
 )
-def test_other_firmware_keeps_existing_profile_but_omits_central_evidence(
-    model: str, firmware: str
+def test_other_firmware_keeps_the_generation_of_its_model(
+    model: str, firmware: str, expected: tuple[str | bool | None, ...]
 ) -> None:
+    """Learning the firmware must not drop what the model is known to do."""
     default = get_gateway_profile(model)
     profile = get_gateway_profile(model, firmware)
     assert type(profile) is type(default)
     assert profile.firmware_version == firmware
-    assert profile.supports_central_season_commands is None
-    assert profile.supports_four_zone_central is None
-    assert profile.has_four_zone_c1_program_offset_quirk is None
+    assert _central_capabilities(profile) == _central_capabilities(default) == expected
     assert profile.supports_heating_actuator_status is default.supports_heating_actuator_status
-    assert default.supports_central_season_commands is not None
     assert get_gateway_profile(model) == default
+
+
+@pytest.mark.parametrize("model", CANONICAL_PROFILE_ORDER)
+def test_unparseable_firmware_counts_as_unknown(model: str) -> None:
+    """MyHOME recorded the firmware of a physical HL4684 as "Unknown" (MyHOME#466)."""
+    default = get_gateway_profile(model)
+    profile = get_gateway_profile(model, "Unknown")
+    assert profile.firmware_version == "Unknown"
+    assert _central_capabilities(profile) == _central_capabilities(default)
+    assert profile.supported_who == default.supported_who
+
+
+@pytest.mark.parametrize(
+    "firmware",
+    [None, "", "Unknown", "020054", "2.0.50", "2.0.54", "2.1.0", (2, 0, 54), "5.99.99"],
+)
+def test_h4684_below_firmware_6_is_gen_a(
+    firmware: str | tuple[int, ...] | None,
+) -> None:
+    profile = get_gateway_profile("H/L4684", firmware)
+    assert _central_capabilities(profile) == GEN_A
+    assert not profile.supports_who(WHO_SOUND_DIFFUSION)
+
+
+@pytest.mark.parametrize(
+    "firmware", ["6.0.0", "060000", "6.0.11", (6, 0, 11), [6, 0, 11], "7.0.0"]
+)
+def test_h4684_from_firmware_6_is_unmeasured(
+    firmware: str | tuple[int, ...] | list[int],
+) -> None:
+    """The 6.0.11 captures rule out Gen A and hold no central unit frame."""
+    profile = get_gateway_profile("H/L4684", firmware)
+    assert _central_capabilities(profile) == UNMEASURED
+    assert profile.supports_who(WHO_SOUND_DIFFUSION)
+
+
+@pytest.mark.parametrize(
+    ("firmware", "expected"),
+    [
+        ("1.0.34", GEN_B),
+        ("010034", GEN_B),
+        ((1, 0, 34), GEN_B),
+        ("2.0", GEN_C),
+        ("2.0.50", GEN_C),
+        ("2.0.51", GEN_C),
+    ],
+)
+def test_f454_firmware_1_is_gen_b(
+    firmware: str | tuple[int, ...], expected: tuple[str | bool | None, ...]
+) -> None:
+    """1.0.34 refuses plain-zone writes that 2.0.51 forwards (MyHOME#697, #994)."""
+    assert _central_capabilities(get_gateway_profile("F454", firmware)) == expected
+
+
+@pytest.mark.parametrize("model", ["F452", "F452V", "H4890", "3578", "Generic", None])
+def test_unmeasured_central_capabilities(model: str | None) -> None:
+    for firmware in (None, "4.0.15"):
+        assert _central_capabilities(get_gateway_profile(model, firmware)) == UNMEASURED
+
+
+def test_owngateway_keeps_central_capabilities_once_firmware_is_known() -> None:
+    """A WHO 13 firmware reply changes them only where the model has a proven break."""
+    from OWNd.connection import OWNGateway
+
+    mhs1 = OWNGateway({"address": "192.168.1.50", "modelName": "MyHomeServer1"})
+    assert _central_capabilities(mhs1.profile) == GEN_D
+    mhs1.firmware = "3.87.13"
+    assert _central_capabilities(mhs1.profile) == GEN_D
+
+    h4684 = OWNGateway({"address": "192.168.1.50", "modelName": "H/L4684"})
+    assert _central_capabilities(h4684.profile) == GEN_A
+    h4684.firmware = "6.0.11"
+    assert _central_capabilities(h4684.profile) == UNMEASURED
 
 
 def test_profile_injection_capability_flags() -> None:
