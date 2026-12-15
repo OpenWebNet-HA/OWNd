@@ -61,6 +61,13 @@ def _validate_who22_area(
     return area
 
 
+def _parse_who22_int(value: object, name: str) -> int:
+    """Return ``value`` as an ``int``, rejecting ``bool`` and non-``int``/``str`` inputs."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return int(value)
+
+
 
 class OWNSoundEvent(OWNEvent):
     """State reported by a WHO 16 sound source or amplifier zone."""
@@ -1220,7 +1227,7 @@ class OWNSoundDiffusionCommand(OWNCommand):
             min_area=1,
             error_msg="output area must be positive (between 1 and 9)",
         )
-        mm_type = int(multimedia_type)
+        mm_type = _parse_who22_int(multimedia_type, "multimedia_type")
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
         message = cls(f"*22*1#{mm_type}#{area}*{target}##")
@@ -1231,7 +1238,7 @@ class OWNSoundDiffusionCommand(OWNCommand):
     def turn_off_atomic(cls, where: str | int, multimedia_type: int | str = 4) -> OWNSoundDiffusionCommand:
         """Power a zone off in one frame: ``*22*0#TYPE#0*WHERE##``."""
         target = _require_non_empty_where(where)
-        mm_type = int(multimedia_type)
+        mm_type = _parse_who22_int(multimedia_type, "multimedia_type")
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
         message = cls(f"*22*0#{mm_type}#0*{target}##")
@@ -1258,7 +1265,7 @@ class OWNSoundDiffusionCommand(OWNCommand):
             min_area=0,
             error_msg="output area must be non-negative (between 0 and 9)",
         )
-        mm_type = int(multimedia_type)
+        mm_type = _parse_who22_int(multimedia_type, "multimedia_type")
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
         message = cls(f"*22*0#{mm_type}#{area}*{target}##")
@@ -1284,7 +1291,7 @@ class OWNSoundDiffusionCommand(OWNCommand):
             multimedia_type: Audio routing mode (default 4 = Stereo).
         """
         target = _require_non_empty_where(where)
-        source = int(source_id)
+        source = _parse_who22_int(source_id, "source")
         if source < 1:
             raise ValueError("source must be positive")
         area = _validate_who22_area(
@@ -1292,7 +1299,7 @@ class OWNSoundDiffusionCommand(OWNCommand):
             min_area=0,
             error_msg="matrix_area must be non-negative (between 0 and 9)",
         )
-        mm_type = int(multimedia_type)
+        mm_type = _parse_who22_int(multimedia_type, "multimedia_type")
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
         message = cls(f"*22*35#{mm_type}#{area}#{source}*{target}##")

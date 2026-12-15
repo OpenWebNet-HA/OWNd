@@ -84,17 +84,21 @@ def test_dim66_empty_where_offline_replies(
         "*#13**66#0##",
         "*#13**66*abc*0##",
         "*#13**66#abc*0##",
-        # Reject synthetic over-arity, mixed #param + *idx, and multi-param shapes
+        # Reject synthetic over-arity, mixed #param + *idx, multi-param, and non-ASCII digit shapes
         "*#13**66*3*256*0##",
         "*#13**66*3*256*##",
         "*#13**66#2*99*0##",
         "*#13**66#2*99*##",
         "*#13**66#2#3*0##",
         "*#13**66#2#3*##",
+        "*#13**66*\u0660*0##",
+        "*#13**66*\u0660*##",
+        "*#13**66#\u0662*0##",
+        "*#13**66#\u0662*##",
     ],
 )
 def test_dim66_empty_where_non_offline_shapes_not_marked_unreachable(frame: str) -> None:
-    """Empty-WHERE non-offline DIM 66 shapes never falsely claim unreachable status."""
+    """Empty-WHERE non-offline or malformed-arity DIM 66 shapes never falsely claim unreachable status."""
     evt = OWNGatewayEvent(frame)
     assert evt.zigbee_product_index is None
     assert evt.zigbee_device_type_code is None
@@ -134,17 +138,47 @@ def test_who22_turn_off_area_builder_and_turn_off_atomic_compat() -> None:
 
 
 def test_who22_area_single_digit_and_bool_guards() -> None:
-    """WHO 22 area arguments reject bool, non-int/str, and multi-digit values (> 9)."""
+    """WHO 22 power/routing arguments reject bool, non-int/str, and multi-digit area values (> 9)."""
     assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", 1)) == "*22*1#4#1*3#1#1##"
     assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", 9)) == "*22*1#4#9*3#1#1##"
-    assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", "9")) == "*22*1#4#9*3#1#1##"
+    assert (
+        str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", "9", multimedia_type="4"))
+        == "*22*1#4#9*3#1#1##"
+    )
+    assert (
+        str(OWNSoundDiffusionCommand.turn_off_atomic("3#7#5", multimedia_type="4"))
+        == "*22*0#4#0*3#7#5##"
+    )
     for bad_on_area in (0, -1, 10, "10", True, False, None, 2.5):
         with pytest.raises(ValueError, match="output area must be positive"):
             OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", bad_on_area)  # type: ignore[arg-type]
 
     assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=0)) == "*22*35#4#0#2*3#1#1##"
     assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=9)) == "*22*35#4#9#2*3#1#1##"
-    assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area="9")) == "*22*35#4#9#2*3#1#1##"
+    assert (
+        str(OWNSoundDiffusionCommand.route_source("3#1#1", "2", matrix_area="9", multimedia_type="4"))
+        == "*22*35#4#9#2*3#1#1##"
+    )
     for bad_matrix_area in (-1, 10, "10", True, False, None, 2.5):
         with pytest.raises(ValueError, match="matrix_area must be non-negative"):
             OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=bad_matrix_area)  # type: ignore[arg-type]
+
+    for bad_int in (True, False, None, 1.5):
+        with pytest.raises(ValueError, match="multimedia_type must be an integer"):
+            OWNSoundDiffusionCommand.turn_on_with_source(
+                "3#1#1", 1, multimedia_type=bad_int  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="multimedia_type must be an integer"):
+            OWNSoundDiffusionCommand.turn_off_atomic(
+                "3#1#1", multimedia_type=bad_int  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="multimedia_type must be an integer"):
+            OWNSoundDiffusionCommand.turn_off_area(
+                "6", 2, multimedia_type=bad_int  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="multimedia_type must be an integer"):
+            OWNSoundDiffusionCommand.route_source(
+                "3#1#1", 2, matrix_area=1, multimedia_type=bad_int  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="source must be an integer"):
+            OWNSoundDiffusionCommand.route_source("3#1#1", bad_int)  # type: ignore[arg-type]
