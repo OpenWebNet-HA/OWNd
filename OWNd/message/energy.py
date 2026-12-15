@@ -108,6 +108,27 @@ def _integer_value(
         return default
 
 
+def _parse_force_duration_param(what_param: list[str]) -> tuple[int | None, bool]:
+    """Decode WHO 18 WHAT 73 ``#`` parameters into ``(duration_tens, is_default)``.
+
+    - Bare ``73`` or single-param ``73#255`` (SCS ``0xFF`` sentinel):
+      ``(None, True)`` — device default forcing duration.
+    - Single-param ``73#<T>`` with ASCII ``1 <= T <= 254``:
+      ``(T, False)`` — timed forcing for ``T * 10`` minutes.
+    - Multi-param ``73#<p1>#<p2>`` (Linux ``bt_supervisione`` ``FD=0x70 TD=0x02``),
+      ``73#0`` (SCS ``0x00`` end-force sentinel), out-of-range values (``> 255``),
+      or non-ASCII digits: ``(None, False)`` while leaving raw ``what_param`` intact.
+    """
+    if not what_param:
+        return None, True
+    if len(what_param) == 1 and what_param[0].isascii():
+        value = int(what_param[0])
+        if 1 <= value <= 254:
+            return value, False
+        if value == 255:
+            return None, True
+    return None, False
+
 
 class OWNEnergyEvent(OWNEvent):
     def __init__(self, data: str) -> None:
@@ -280,9 +301,13 @@ class OWNEnergyEvent(OWNEvent):
                     self._dimension_value, 0
                 )
                 self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._current_month_partial_consumption} Wh up to now this month."  # pylint: disable=line-too-long
-            elif self._dimension == ACTUATOR_DIM_STATUS:
+            elif (
+                self._dimension == ACTUATOR_DIM_STATUS
+                and not self._dimension_param
+                and where.startswith("7")
+            ):
                 if len(self._dimension_value) >= 6 and all(
-                    self._dimension_value[:6]
+                    v and v.isascii() for v in self._dimension_value[:6]
                 ):
                     (
                         disabled_raw,
@@ -292,35 +317,45 @@ class OWNEnergyEvent(OWNEvent):
                         phase_raw,
                         advanced_raw,
                     ) = (int(v) for v in self._dimension_value[:6])
-                    self._type = MESSAGE_TYPE_ACTUATOR_STATUS
-                    self._actuator_disabled = disabled_raw == 1
-                    self._actuator_forced = forcing_raw == 1
-                    self._actuator_below_threshold = threshold_raw == 1
-                    self._actuator_in_protection = protection_raw == 1
-                    self._actuator_local_phase_disabled = phase_raw == 1
-                    self._actuator_advanced_mode = advanced_raw
-                    self._actuator_status = {
-                        "disabled": self._actuator_disabled,
-                        "forcing": self._actuator_forced,
-                        "below_threshold": self._actuator_below_threshold,
-                        "protection": self._actuator_in_protection,
-                        "local_phase_disabled": self._actuator_local_phase_disabled,
-                        "advanced_mode": self._actuator_advanced_mode,
-                        "advanced_mode_name": ACTUATOR_ADVANCED_MODES.get(
-                            advanced_raw
-                        ),
-                    }
-                    state_desc = (
-                        "disabled" if self._actuator_disabled else "enabled"
-                    )
-                    forcing_desc = (
-                        "forced" if self._actuator_forced else "not forced"
-                    )
-                    self._human_readable_log = (
-                        f"Actuator {self.target_address} status: "
-                        f"{state_desc}, {forcing_desc}."
-                    )
-        elif self._what in ACTUATOR_WHATS:
+                    if all(
+                        flag in (0, 1)
+                        for flag in (
+                            disabled_raw,
+                            forcing_raw,
+                            threshold_raw,
+                            protection_raw,
+                            phase_raw,
+                        )
+                    ):
+                        self._type = MESSAGE_TYPE_ACTUATOR_STATUS
+                        self._actuator_disabled = disabled_raw == 1
+                        self._actuator_forced = forcing_raw == 1
+                        self._actuator_below_threshold = threshold_raw == 1
+                        self._actuator_in_protection = protection_raw == 1
+                        self._actuator_local_phase_disabled = phase_raw == 1
+                        self._actuator_advanced_mode = advanced_raw
+                        self._actuator_status = {
+                            "disabled": self._actuator_disabled,
+                            "forcing": self._actuator_forced,
+                            "below_threshold": self._actuator_below_threshold,
+                            "protection": self._actuator_in_protection,
+                            "local_phase_disabled": self._actuator_local_phase_disabled,
+                            "advanced_mode": self._actuator_advanced_mode,
+                            "advanced_mode_name": ACTUATOR_ADVANCED_MODES.get(
+                                advanced_raw
+                            ),
+                        }
+                        state_desc = (
+                            "disabled" if self._actuator_disabled else "enabled"
+                        )
+                        forcing_desc = (
+                            "forced" if self._actuator_forced else "not forced"
+                        )
+                        self._human_readable_log = (
+                            f"Actuator {self.target_address} status: "
+                            f"{state_desc}, {forcing_desc}."
+                        )
+        elif self._what in ACTUATOR_WHATS and where.startswith("7"):
             self._type = MESSAGE_TYPE_ACTUATOR_COMMAND
             self._actuator_action = self._what
             if self._what == ACTUATOR_ENABLE:
@@ -328,16 +363,25 @@ class OWNEnergyEvent(OWNEvent):
                     f"Actuator {self.target_address} enable command."
                 )
             elif self._what == ACTUATOR_FORCE:
-                if self._what_param:
-                    self._force_duration_tens = int(self._what_param[0])
+                duration_tens, is_default = _parse_force_duration_param(
+                    self._what_param
+                )
+                if duration_tens is not None:
+                    self._force_duration_tens = duration_tens
                     self._human_readable_log = (
                         f"Actuator {self.target_address} force command for "
-                        f"{self._force_duration_tens * 10} minutes."
+                        f"{duration_tens * 10} minutes."
                     )
-                else:
+                elif is_default:
                     self._human_readable_log = (
                         f"Actuator {self.target_address} force command "
                         f"(default duration)."
+                    )
+                else:
+                    raw_params = "#".join(self._what_param)
+                    self._human_readable_log = (
+                        f"Actuator {self.target_address} force command "
+                        f"({ACTUATOR_FORCE}#{raw_params})."
                     )
             else:
                 self._human_readable_log = (
@@ -642,22 +686,38 @@ class OWNEnergyCommand(OWNCommand):
     def __init__(self, data: str) -> None:
         super().__init__(data)
         self._force_duration_tens: int | None = None
-        if self._dimension == ACTUATOR_DIM_STATUS and self.is_dimension_request:
+        where = self._where or ""
+        if not where.startswith("7"):
+            return
+        if (
+            self._dimension == ACTUATOR_DIM_STATUS
+            and self.is_dimension_request
+            and not self._dimension_param
+        ):
             self._human_readable_log = (
                 f"Requesting actuator status from {self.target_address}."
             )
         elif self._what == ACTUATOR_ENABLE:
             self._human_readable_log = f"Enabling actuator {self.target_address}."
         elif self._what == ACTUATOR_FORCE:
-            if self._what_param:
-                self._force_duration_tens = int(self._what_param[0])
+            duration_tens, is_default = _parse_force_duration_param(
+                self._what_param
+            )
+            if duration_tens is not None:
+                self._force_duration_tens = duration_tens
                 self._human_readable_log = (
                     f"Forcing actuator {self.target_address} for "
-                    f"{self._force_duration_tens * 10} minutes."
+                    f"{duration_tens * 10} minutes."
                 )
-            else:
+            elif is_default:
                 self._human_readable_log = (
                     f"Forcing actuator {self.target_address} for default duration."
+                )
+            else:
+                raw_params = "#".join(self._what_param)
+                self._human_readable_log = (
+                    f"Forcing actuator {self.target_address} "
+                    f"({ACTUATOR_FORCE}#{raw_params})."
                 )
         elif self._what == ACTUATOR_END_FORCE:
             self._human_readable_log = (
@@ -718,6 +778,7 @@ class OWNEnergyCommand(OWNCommand):
         """End forcing on a WHO 18 Energy Management actuator: ``*18*74*7N#0##`` (N = 1..63)."""
         target = _validate_energy_actuator_where(where)
         return cls(f"*18*{ACTUATOR_END_FORCE}*{target}##")
+
     @classmethod
     def start_sending_instant_power(
         cls, where: str | int, duration: int = 65, energy_type: int = 1

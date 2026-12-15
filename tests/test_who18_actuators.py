@@ -215,10 +215,18 @@ def test_dimension_71_actuator_status_parsing(
         "*#18*72#0*71*1*0*0##",
         "*#18*72#0*71*1**0*0*0*0##",
         "*#18*72#0*71******##",
+        "*#18*72#0*71*2*3*4*5*6*0##",
+        "*#18*72#0*71*2*0*0*0*0*0##",
+        "*#18*72#0*71*0*2*0*0*0*0##",
+        "*#18*72#0*71*0*0*2*0*0*0##",
+        "*#18*72#0*71*0*0*0*2*0*0##",
+        "*#18*72#0*71*0*0*0*0*2*0##",
+        "*#18*72#0*71*\u0661*0*0*0*0*0##",
+        "*#18*72#0*71#1*1*0*0*0*0*0##",
     ],
 )
-def test_dimension_71_truncated_or_empty_values_ignored_gracefully(frame: str) -> None:
-    """Truncated or empty-field Dimension 71 frames do not crash or synthesize state."""
+def test_dimension_71_invalid_or_truncated_values_ignored_gracefully(frame: str) -> None:
+    """Truncated, non-binary, non-ASCII, or parameterized Dimension 71 frames are ignored."""
     event = OWNEvent.parse(frame)
     assert isinstance(event, OWNEnergyEvent)
     assert event.message_type is None
@@ -231,6 +239,31 @@ def test_dimension_71_truncated_or_empty_values_ignored_gracefully(frame: str) -
     assert event.is_advanced is None
     assert event.advanced_mode_name is None
     assert event.actuator_status == {}
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "*#18*51*71*1*0*0*0*0*0##",
+        "*#18*11*71*1*0*0*0*0*0##",
+        "*18*71*51##",
+        "*18*73*51##",
+        "*18*73#15*51##",
+        "*18*74*11##",
+    ],
+)
+def test_non_actuator_where_family_not_decoded_as_actuator_event(frame: str) -> None:
+    """WHO 18 meter (5N) and Stop&Go (1N) addresses are never decoded as actuator events."""
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNEnergyEvent)
+    assert event.is_actuator is False
+    assert event.message_type is None
+    assert event.is_disabled is None
+    assert event.actuator_status == {}
+    assert event.actuator_action is None
+    assert event.force_duration_tens is None
+    assert event.force_duration_minutes is None
+    assert event.human_readable_log == frame
 
 
 def test_non_actuator_energy_event_leaves_actuator_fields_none() -> None:
@@ -255,6 +288,13 @@ def test_non_actuator_energy_event_leaves_actuator_fields_none() -> None:
 @pytest.mark.parametrize(
     ("frame", "expected_action", "expected_tens", "expected_minutes", "expected_log"),
     [
+        (
+            "*18*71*71##",
+            ACTUATOR_ENABLE,
+            None,
+            None,
+            "Actuator 71 enable command.",
+        ),
         (
             "*18*71*72#0##",
             ACTUATOR_ENABLE,
@@ -282,6 +322,52 @@ def test_non_actuator_energy_event_leaves_actuator_fields_none() -> None:
             15,
             150,
             "Actuator 72#0 force command for 150 minutes.",
+        ),
+        # F455 echo for SCS 0xFF (default duration sentinel)
+        (
+            "*18*73#255*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (default duration).",
+        ),
+        # F455 echo for SCS 0x00 (end-force sentinel)
+        (
+            "*18*73#0*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (73#0).",
+        ),
+        # Linux bt_supervisione 2-param FD=0x70 TD=0x02 frames
+        (
+            "*18*73#0#0*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (73#0#0).",
+        ),
+        (
+            "*18*73#1#15*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (73#1#15).",
+        ),
+        # Out-of-range and non-ASCII duration parameters leave duration None
+        (
+            "*18*73#999*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (73#999).",
+        ),
+        (
+            "*18*73#\u0661*72#0##",
+            ACTUATOR_FORCE,
+            None,
+            None,
+            "Actuator 72#0 force command (73#\u0661).",
         ),
         (
             "*18*74*72#0##",
@@ -406,13 +492,77 @@ def test_force_actuator_default_and_timed_builders() -> None:
         assert parsed_timed.force_duration_minutes == tens * 10
 
 
+@pytest.mark.parametrize(
+    ("frame", "expected_params", "expected_log"),
+    [
+        (
+            "*18*73#255*72#0##",
+            ["255"],
+            "Forcing actuator 72#0 for default duration.",
+        ),
+        (
+            "*18*73#0*72#0##",
+            ["0"],
+            "Forcing actuator 72#0 (73#0).",
+        ),
+        (
+            "*18*73#0#0*72#0##",
+            ["0", "0"],
+            "Forcing actuator 72#0 (73#0#0).",
+        ),
+        (
+            "*18*73#1#15*72#0##",
+            ["1", "15"],
+            "Forcing actuator 72#0 (73#1#15).",
+        ),
+        (
+            "*18*73#999*72#0##",
+            ["999"],
+            "Forcing actuator 72#0 (73#999).",
+        ),
+    ],
+)
+def test_force_command_special_and_multi_param_frames_preserve_raw_params(
+    frame: str,
+    expected_params: list[str],
+    expected_log: str,
+) -> None:
+    """WHAT 73 sentinels (0, 255), 2-param Linux frames, and out-of-range params keep duration None."""
+    cmd = OWNCommand.parse(frame)
+    assert isinstance(cmd, OWNEnergyCommand)
+    assert cmd.what == ACTUATOR_FORCE
+    assert cmd.what_param == expected_params
+    assert cmd.force_duration_tens is None
+    assert cmd.force_duration_minutes is None
+    assert cmd.human_readable_log == expected_log
+
+    evt = OWNEvent.parse(frame)
+    assert isinstance(evt, OWNEnergyEvent)
+    assert evt.what == ACTUATOR_FORCE
+    assert evt.what_param == expected_params
+    assert evt.force_duration_tens is None
+    assert evt.force_duration_minutes is None
+
+
 def test_energy_command_target_address_without_where_param() -> None:
-    """OWNEnergyCommand.target_address returns plain WHERE when there is no #0 suffix."""
+    """OWNEnergyCommand guards non-7N WHERE, parameterized DIM 71, replies, and unknown WHAT."""
     cmd = OWNCommand.parse("*#18*51*113##")
     assert isinstance(cmd, OWNEnergyCommand)
     assert cmd.target_address == "51"
     assert cmd.force_duration_tens is None
     assert cmd.force_duration_minutes is None
+
+    # Non-actuator WHERE (5N / 1N) does not format actuator command logs or duration
+    for non_actuator in ("*#18*51*71##", "*18*71*51##", "*18*73#15*51##", "*18*74*11##"):
+        parsed_non = OWNCommand.parse(non_actuator)
+        assert isinstance(parsed_non, OWNEnergyCommand)
+        assert parsed_non.force_duration_tens is None
+        assert parsed_non.human_readable_log == non_actuator
+
+    # Parameterized Dimension 71 request does not match bare Dimension 71 status read
+    param_req = OWNCommand.parse("*#18*72#0*71#1##")
+    assert isinstance(param_req, OWNEnergyCommand)
+    assert param_req.human_readable_log == "*#18*72#0*71#1##"
 
     # Dimension 71 reply parsed as command does not trigger the request log branch
     reply_as_cmd = OWNEnergyCommand("*#18*72#0*71*1*0*0*0*0*0##")
