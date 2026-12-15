@@ -51,10 +51,13 @@ long-standing behaviour and is not changed on the strength of these notes):
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from .base import (
     OWNCommand,
     OWNEvent,
+    _has_zigbee_context,
+    get_parse_gateway,
     register_command_parser,
     register_event_parser,
     require_address_where,
@@ -249,7 +252,14 @@ class OWNAutomationCommand(OWNCommand):
         return message
 
     @classmethod
-    def set_shutter_level(cls, where: str | int, level: int = 30) -> OWNAutomationCommand:
+    def set_shutter_level(
+        cls,
+        where: str | int,
+        level: int = 30,
+        *,
+        zigbee: bool | None = None,
+        gateway: Any = None,
+    ) -> OWNAutomationCommand:
         target = require_address_where(where)
         if (
             isinstance(level, bool)
@@ -258,7 +268,20 @@ class OWNAutomationCommand(OWNCommand):
         ):
             raise ValueError("shutter level must be between 0 and 100")
         lvl = int(level)
-        message = cls(f"*#2*{target}*#11#001*{lvl}##")
+        eff_gateway = gateway if gateway is not None else get_parse_gateway()
+        if zigbee is not None:
+            use_zigbee = bool(zigbee)
+        elif _has_zigbee_context(eff_gateway):
+            probe = cls(f"*2*1*{target}##")
+            probe._gateway = eff_gateway
+            use_zigbee = probe.is_zigbee
+        else:
+            use_zigbee = False
+        if use_zigbee:
+            message = cls(f"*#2*{target}*#11*{lvl}##")
+            message._gateway = eff_gateway
+        else:
+            message = cls(f"*#2*{target}*#11#001*{lvl}##")
         message._human_readable_log = f"Setting shutter {message._where}{message._interface_log_text} position to {lvl}%."
         return message
 
