@@ -4,6 +4,17 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.0b4] - 2026-12-15
+
+### Added
+- **Public Serial Enumeration & Exception Exports (`OWNd.transport.serial`)**:
+  - Exported lazy `list_serial_ports()` and PEP 562 lazy `SerialException` from `OWNd.transport.serial` (`__all__`) so downstream consumers do not need direct `serialx` imports.
+  - Added public `AsyncSerialTransport.gateway` property and setter so callers can update the gateway profile after firmware identification without accessing `_gateway`.
+- **Empty-`WHERE` & Empty-Trailing-Token Offline `DIM 66` Decoding (`OWNGatewayEvent`)**:
+  - Decoded empty-`WHERE` unreachable Dimension 66 replies (`*#13**66*<IDX>*0##`, `*#13**66#<IDX>*0##`, `*#13**66*<IDX>*##`, `*#13**66#<IDX>*##`), setting `zigbee_product_index` and `is_zigbee_product_unreachable = True` while keeping single-value `*#13**66*<IDX>##` requests untouched.
+- **Area-Parameterized WHO 22 Turn-Off Builder (`OWNSoundDiffusionCommand.turn_off_area`)**:
+  - Added `OWNSoundDiffusionCommand.turn_off_area(where, output_area, multimedia_type=4)` emitting `*22*0#<TYPE>#<AREA>*<WHERE>##` while keeping `turn_off_atomic()` backwards-compatible.
+
 ## [2.1.0b3] - 2026-11-30
 
 ### Added

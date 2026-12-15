@@ -9,7 +9,10 @@ import errno
 import logging
 import re
 import sys
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from serialx import SerialException, SerialPortInfo
 
 from ..connection import COMMAND_RESPONSE_MAX_FRAMES, COMMAND_TIMEOUT
 from ..connection.command_session import (
@@ -57,11 +60,45 @@ _SENSITIVE_WIRE_TEXT_RE = re.compile(r"(\*#13\*\*(?:10|12)\*)[0-9*]+")
 _WHO2_UP_DOWN_PREFIX_RE = re.compile(r"^\*0*2\*0*[12]\*")
 
 
+__all__ = [
+    "AsyncSerialTransport",
+    "BUSY_RETRY_DELAY",
+    "BUSY_RETRY_MAX_ATTEMPTS",
+    "DEFAULT_BAUDRATE",
+    "DIM66_QUIET_WINDOW",
+    "LATE_DIM66_ACK_GUARD",
+    "MAX_RX_BUFFER",
+    "READ_CHUNK_SIZE",
+    "RECONNECT_BACKOFF_STEPS",
+    "RawFrameCallback",
+    "SEPARATOR",
+    "STATUS_REPLY_ACK_WINDOW",
+    "SerialException",
+    "list_serial_ports",
+    "open_serial_connection",
+]
+
+
 async def open_serial_connection(**kwargs: Any) -> tuple[Any, Any]:
     """Open an exclusive serial connection via ``serialx`` (imported lazily)."""
     from serialx import open_serial_connection as _serialx_open
 
     return await _serialx_open(**kwargs)
+
+
+def list_serial_ports(**kwargs: Any) -> list[SerialPortInfo]:
+    """Enumerate available serial ports via ``serialx`` (imported lazily)."""
+    from serialx import list_serial_ports as _serialx_list_ports
+
+    return _serialx_list_ports(**kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SerialException":
+        from serialx import SerialException
+
+        return SerialException
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _serial_exception_type() -> type[Exception]:
@@ -222,6 +259,15 @@ class AsyncSerialTransport(OWNTransport):
     @raw_frame_callback.setter
     def raw_frame_callback(self, callback: RawFrameCallback | None) -> None:
         self._raw_frame_callback = callback
+
+    @property
+    def gateway(self) -> Any:
+        """Return the gateway profile or handle used for frame parsing."""
+        return self._gateway
+
+    @gateway.setter
+    def gateway(self, value: Any) -> None:
+        self._gateway = value
 
     def _set_connected(self, value: bool) -> None:
         if value == self._connected:

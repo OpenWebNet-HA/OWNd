@@ -23,12 +23,14 @@ from OWNd.message import (
     OWNLightingCommand,
     OWNMessage,
     OWNSceneCommand,
+    OWNSoundDiffusionCommand,
     is_who18_dimension_52_crash_form,
     is_who4_dimension_22_crash_form,
     who4_bt_termo_crash_reason,
 )
 from OWNd.profiles import Legrand3578Profile
 from OWNd.transport import AsyncSerialTransport, AsyncTcpTransport, OWNTransport
+from OWNd.transport.serial import SerialException, list_serial_ports
 
 
 def frame_is_refused(frame: str, raw: bytes) -> bool:
@@ -58,6 +60,8 @@ async def send_built_command(session: OWNCommandSession) -> None:
     await session.send(OWNEnergyCommand.force_actuator("72#0"))
     await session.send(OWNEnergyCommand.force_actuator("72#0", 15))
     await session.send(OWNEnergyCommand.end_force_actuator("72#0"))
+    await session.send(OWNSoundDiffusionCommand.turn_off_area("6", 2))
+    await session.send(OWNSoundDiffusionCommand.turn_off_area("3#1#1", 2, multimedia_type=4))
 
 
 async def send_parsed_command(session: OWNCommandSession, frame: str) -> None:
@@ -137,4 +141,12 @@ async def zigbee_serial_contract() -> tuple[str | None, bool, tuple[int, int, in
         _is_busy: bool = err.busy
         _ = _is_busy
     _ = (serial_transport.ieee_address, serial_transport.firmware_version)
+    serial_transport.gateway = Legrand3578Profile("1.2.4")
+    _gw = serial_transport.gateway
+    _ = _gw
+    try:
+        _ports = list_serial_ports()
+        _ = _ports
+    except SerialException:
+        pass
     return zb_where, is_zb, serial_transport.firmware_version_tuple

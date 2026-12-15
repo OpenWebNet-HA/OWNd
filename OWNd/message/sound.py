@@ -1217,6 +1217,33 @@ class OWNSoundDiffusionCommand(OWNCommand):
         return message
 
     @classmethod
+    def turn_off_area(
+        cls,
+        where: str | int,
+        output_area: int | str,
+        multimedia_type: int | str = 4,
+    ) -> OWNSoundDiffusionCommand:
+        """Power a zone or area off on ``output_area``: ``*22*0#TYPE#AREA*WHERE##``.
+
+        Parameters:
+            where: Target zone or broadcast address (e.g. ``6``, ``3#1#1``).
+            output_area: Output/environment area number (``>= 0``; ``0`` = atomic all-area).
+            multimedia_type: Multimedia/audio type code (default ``4`` = Stereo).
+        """
+        target = _require_non_empty_where(where)
+        area = int(output_area)
+        if area < 0:
+            raise ValueError("output area must be non-negative")
+        mm_type = int(multimedia_type)
+        if mm_type < 0:
+            raise ValueError("multimedia_type must be non-negative")
+        message = cls(f"*22*0#{mm_type}#{area}*{target}##")
+        message._human_readable_log = (
+            f"Turning OFF sound diffusion device {target} (output area {area})."
+        )
+        return message
+
+    @classmethod
     def route_source(
         cls,
         where: str | int,
