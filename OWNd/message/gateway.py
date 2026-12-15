@@ -493,20 +493,24 @@ class OWNGatewayEvent(OWNEvent):
             and not self._where
             and self._dimension_value
         ):
-            # Spec §11.5.5 empty-WHERE unreachable replies:
-            # *#13**66*<IDX>*0##, *#13**66#<IDX>*0##, *#13**66*<IDX>*##, *#13**66#<IDX>*##
+            # OpenZigBee v4.0 PDF §11.5.5 prints ``*#13*where#9*66#index*0##``
+            # with a non-empty WHERE; the empty-WHERE and empty-trailing-token
+            # forms below (*#13**66*<IDX>*0##, *#13**66#<IDX>*0##,
+            # *#13**66*<IDX>*##, *#13**66#<IDX>*##) are defensive compatibility
+            # variants.
             offline_idx: int | None = None
             offline_code: int | None = None
             if (
-                len(self._dimension_value) >= 2
+                not self._dimension_param
+                and len(self._dimension_value) == 2
                 and _is_ascii_digits(self._dimension_value[0])
-                and self._dimension_value[-1] in ("", "0")
+                and self._dimension_value[1] in ("", "0")
             ):
                 offline_idx = int(self._dimension_value[0])
-                if self._dimension_value[-1] == "0":
+                if self._dimension_value[1] == "0":
                     offline_code = 0
             elif (
-                self._dimension_param
+                len(self._dimension_param) == 1
                 and _is_ascii_digits(self._dimension_param[0])
                 and len(self._dimension_value) == 1
                 and self._dimension_value[0] in ("", "0")
