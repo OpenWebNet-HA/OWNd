@@ -84,6 +84,13 @@ def test_dim66_empty_where_offline_replies(
         "*#13**66#0##",
         "*#13**66*abc*0##",
         "*#13**66#abc*0##",
+        # Reject synthetic over-arity, mixed #param + *idx, and multi-param shapes
+        "*#13**66*3*256*0##",
+        "*#13**66*3*256*##",
+        "*#13**66#2*99*0##",
+        "*#13**66#2*99*##",
+        "*#13**66#2#3*0##",
+        "*#13**66#2#3*##",
     ],
 )
 def test_dim66_empty_where_non_offline_shapes_not_marked_unreachable(frame: str) -> None:
@@ -106,6 +113,10 @@ def test_who22_turn_off_area_builder_and_turn_off_atomic_compat() -> None:
     assert str(cmd_zero) == "*22*0#4#0*3#1#1##"
     assert cmd_zero.is_valid is True
 
+    cmd_nine = OWNSoundDiffusionCommand.turn_off_area("6", 9)
+    assert str(cmd_nine) == "*22*0#4#9*6##"
+    assert cmd_nine.is_valid is True
+
     cmd_str = OWNSoundDiffusionCommand.turn_off_area(6, "3", multimedia_type="4")
     assert str(cmd_str) == "*22*0#4#3*6##"
 
@@ -113,9 +124,27 @@ def test_who22_turn_off_area_builder_and_turn_off_atomic_compat() -> None:
     cmd_atomic = OWNSoundDiffusionCommand.turn_off_atomic("3#7#5")
     assert str(cmd_atomic) == "*22*0#4#0*3#7#5##"
 
-    with pytest.raises(ValueError, match="output area must be non-negative"):
-        OWNSoundDiffusionCommand.turn_off_area("6", -1)
+    for bad_area in (-1, 10, "10", True, False, None, 1.5):
+        with pytest.raises(ValueError, match="output area must be non-negative"):
+            OWNSoundDiffusionCommand.turn_off_area("6", bad_area)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="multimedia_type must be non-negative"):
         OWNSoundDiffusionCommand.turn_off_area("6", 2, multimedia_type=-1)
     with pytest.raises(ValueError):
         OWNSoundDiffusionCommand.turn_off_area("", 2)
+
+
+def test_who22_area_single_digit_and_bool_guards() -> None:
+    """WHO 22 area arguments reject bool, non-int/str, and multi-digit values (> 9)."""
+    assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", 1)) == "*22*1#4#1*3#1#1##"
+    assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", 9)) == "*22*1#4#9*3#1#1##"
+    assert str(OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", "9")) == "*22*1#4#9*3#1#1##"
+    for bad_on_area in (0, -1, 10, "10", True, False, None, 2.5):
+        with pytest.raises(ValueError, match="output area must be positive"):
+            OWNSoundDiffusionCommand.turn_on_with_source("3#1#1", bad_on_area)  # type: ignore[arg-type]
+
+    assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=0)) == "*22*35#4#0#2*3#1#1##"
+    assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=9)) == "*22*35#4#9#2*3#1#1##"
+    assert str(OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area="9")) == "*22*35#4#9#2*3#1#1##"
+    for bad_matrix_area in (-1, 10, "10", True, False, None, 2.5):
+        with pytest.raises(ValueError, match="matrix_area must be non-negative"):
+            OWNSoundDiffusionCommand.route_source("3#1#1", 2, matrix_area=bad_matrix_area)  # type: ignore[arg-type]

@@ -41,6 +41,26 @@ def _validate_frequency_step(step: object) -> int:
     return s
 
 
+def _validate_who22_area(
+    value: object,
+    *,
+    min_area: int,
+    error_msg: str,
+) -> int:
+    """Return ``value`` as a single-digit WHO 22 area (``min_area..9``), else raise ``ValueError``.
+
+    WHO 22 gateways (``bt_multi`` / ``coso``) encode ``<AREA>`` as a single
+    ASCII digit (``%c``), so multi-digit values such as ``10`` silently
+    truncate to ``1``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(error_msg)
+    area = int(value)
+    if not min_area <= area <= 9:
+        raise ValueError(error_msg)
+    return area
+
+
 
 class OWNSoundEvent(OWNEvent):
     """State reported by a WHO 16 sound source or amplifier zone."""
@@ -1188,16 +1208,18 @@ class OWNSoundDiffusionCommand(OWNCommand):
     ) -> OWNSoundDiffusionCommand:
         """Power a source or an amplifier on: ``*22*1#TYPE#AREA*WHERE##`` (TYPE 4 on the traced plants).
 
-        ``output_area`` is the WHO 22 PDF's ``<area>``, "the output area where
-        the source is ON" (version 1.1, sections 1.1, 3.1.2 and 3.2.2), not a
-        source: to switch a source on, pass it as the WHERE (``2#SOURCE``). The
-        method keeps its historical name; the second parameter was called
-        ``source_id`` before.
+        ``output_area`` is the WHO 22 PDF's single-digit ``<area>`` (``1..9``),
+        "the output area where the source is ON" (version 1.1, sections 1.1,
+        3.1.2 and 3.2.2), not a source: to switch a source on, pass it as the
+        WHERE (``2#SOURCE``). The method keeps its historical name; the second
+        parameter was called ``source_id`` before.
         """
         target = _require_non_empty_where(where)
-        area = int(output_area)
-        if area < 1:
-            raise ValueError("output area must be positive")
+        area = _validate_who22_area(
+            output_area,
+            min_area=1,
+            error_msg="output area must be positive (between 1 and 9)",
+        )
         mm_type = int(multimedia_type)
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
@@ -1227,13 +1249,15 @@ class OWNSoundDiffusionCommand(OWNCommand):
 
         Parameters:
             where: Target zone or broadcast address (e.g. ``6``, ``3#1#1``).
-            output_area: Output/environment area number (``>= 0``; ``0`` = atomic all-area).
+            output_area: Single-digit output/environment area number (``0..9``; ``0`` = atomic all-area).
             multimedia_type: Multimedia/audio type code (default ``4`` = Stereo).
         """
         target = _require_non_empty_where(where)
-        area = int(output_area)
-        if area < 0:
-            raise ValueError("output area must be non-negative")
+        area = _validate_who22_area(
+            output_area,
+            min_area=0,
+            error_msg="output area must be non-negative (between 0 and 9)",
+        )
         mm_type = int(multimedia_type)
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
@@ -1256,16 +1280,18 @@ class OWNSoundDiffusionCommand(OWNCommand):
         Parameters:
             where: Target zone address (e.g. 3#1#1).
             source_id: Source ID (e.g. 1, 2, 7 for FM Tuner).
-            matrix_area: Matrix distribution channel/area (default 1; area 0 on plant broadcast).
+            matrix_area: Single-digit matrix distribution channel/area (``0..9``, default 1; area 0 on plant broadcast).
             multimedia_type: Audio routing mode (default 4 = Stereo).
         """
         target = _require_non_empty_where(where)
         source = int(source_id)
         if source < 1:
             raise ValueError("source must be positive")
-        area = int(matrix_area)
-        if area < 0:
-            raise ValueError("matrix_area must be non-negative")
+        area = _validate_who22_area(
+            matrix_area,
+            min_area=0,
+            error_msg="matrix_area must be non-negative (between 0 and 9)",
+        )
         mm_type = int(multimedia_type)
         if mm_type < 0:
             raise ValueError("multimedia_type must be non-negative")
