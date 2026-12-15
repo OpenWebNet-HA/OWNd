@@ -18,6 +18,7 @@ from OWNd.exceptions import OWNNackError
 from OWNd.message import (
     OWNAutomationCommand,
     OWNCommand,
+    OWNEnergyCommand,
     OWNGatewayCommand,
     OWNLightingCommand,
     OWNMessage,
@@ -52,6 +53,11 @@ async def send_built_command(session: OWNCommandSession) -> None:
     await session.send(OWNLightingCommand.status("11"), is_status_request=True)
     await session.send(OWNSceneCommand.start("1"))
     await session.send(OWNSceneCommand.status("1"), is_status_request=True)
+    await session.send(OWNEnergyCommand.request_actuator_status("72#0"), is_status_request=True)
+    await session.send(OWNEnergyCommand.enable_actuator("72#0"))
+    await session.send(OWNEnergyCommand.force_actuator("72#0"))
+    await session.send(OWNEnergyCommand.force_actuator("72#0", 15))
+    await session.send(OWNEnergyCommand.end_force_actuator("72#0"))
 
 
 async def send_parsed_command(session: OWNCommandSession, frame: str) -> None:

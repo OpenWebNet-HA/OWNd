@@ -93,3 +93,13 @@ def test_energy_event_out_of_calendar_day_is_dropped_with_a_reason() -> None:
     assert day_11 is not None
     assert day_11.message_type == "daily_consumption"
     assert day_11.daily_consumption["value"] == 20
+
+
+def test_historical_series_future_month_rollover_is_calendar_independent() -> None:
+    """Dimension 513/514 future-month year rollover stays covered in December too."""
+    with patch("OWNd.message.energy.datetime.date", FixedLeapDay):
+        evt_513 = OWNEnergyEvent("*#18*51*513#12*15*120##")
+        evt_514 = OWNEnergyEvent("*#18*51*514#12*15*240##")
+
+    assert evt_513.daily_consumption == {"date": datetime.date(2023, 12, 15), "value": 120}
+    assert evt_514.daily_consumption == {"date": datetime.date(2022, 12, 15), "value": 240}

@@ -24,6 +24,32 @@ MESSAGE_TYPE_CURRENT_DAY_CONSUMPTION = "current_day_partial_consumption"
 MESSAGE_TYPE_CURRENT_MONTH_CONSUMPTION = "current_month_partial_consumption"
 MESSAGE_TYPE_AUTO_UPDATE_INTERVAL = "auto_update_interval"
 MESSAGE_TYPE_STOP_AND_GO = "stop_and_go"
+MESSAGE_TYPE_ACTUATOR_STATUS = "actuator_status"
+MESSAGE_TYPE_ACTUATOR_COMMAND = "actuator_command"
+
+# Energy Management actuator (F522 / F523) commands and Dimension 71 status
+# (WHO_18.pdf 5.1.7..5.1.10, 5.2.23; live F523 trace MyHOME#466/#1097;
+# own-firmware-oracle energy-actuators suite).
+ACTUATOR_ENABLE = 71
+ACTUATOR_FORCE = 73
+ACTUATOR_END_FORCE = 74
+ACTUATOR_DIM_STATUS = 71
+
+ACTUATOR_WHATS = frozenset({
+    ACTUATOR_ENABLE,
+    ACTUATOR_FORCE,
+    ACTUATOR_END_FORCE,
+})
+
+# WHO_18.pdf 5.2.23 lists advanced = 1 (Advanced) / 2 (Basic), while both
+# Linux bt_supervisione (Gen 1B-3) and bare-metal L4686SDK extract bit 2 of
+# SCS byte b0 as a single bit (0 or 1), and live F523 hardware (MyHOME#466)
+# emits 0. Both 0 and 2 therefore represent basic/non-advanced mode.
+ACTUATOR_ADVANCED_MODES: dict[int, str] = {
+    0: "basic",
+    1: "advanced",
+    2: "basic",
+}
 
 # Stop&Go (F16EB) automatic reset breaker constants (findings/MyHomeServer1/energy-ts10.md)
 STOP_AND_GO_OPEN = 21
@@ -82,6 +108,27 @@ def _integer_value(
         return default
 
 
+def _parse_force_duration_param(what_param: list[str]) -> tuple[int | None, bool]:
+    """Decode WHO 18 WHAT 73 ``#`` parameters into ``(duration_tens, is_default)``.
+
+    - Bare ``73`` or single-param ``73#255`` (SCS ``0xFF`` sentinel):
+      ``(None, True)`` — device default forcing duration.
+    - Single-param ``73#<T>`` with ASCII ``1 <= T <= 254``:
+      ``(T, False)`` — timed forcing for ``T * 10`` minutes.
+    - Multi-param ``73#<p1>#<p2>`` (Linux ``bt_supervisione`` ``FD=0x70 TD=0x02``),
+      ``73#0`` (SCS ``0x00`` end-force sentinel), out-of-range values (``> 255``),
+      or non-ASCII digits: ``(None, False)`` while leaving raw ``what_param`` intact.
+    """
+    if not what_param:
+        return None, True
+    if len(what_param) == 1 and what_param[0].isascii():
+        value = int(what_param[0])
+        if 1 <= value <= 254:
+            return value, False
+        if value == 255:
+            return None, True
+    return None, False
+
 
 class OWNEnergyEvent(OWNEvent):
     def __init__(self, data: str) -> None:
@@ -100,6 +147,15 @@ class OWNEnergyEvent(OWNEvent):
         self._current_month_partial_consumption = 0
         self._update_interval: int | None = None
         self._energy_type: int | None = None
+        self._actuator_disabled: bool | None = None
+        self._actuator_forced: bool | None = None
+        self._actuator_below_threshold: bool | None = None
+        self._actuator_in_protection: bool | None = None
+        self._actuator_local_phase_disabled: bool | None = None
+        self._actuator_advanced_mode: int | None = None
+        self._actuator_status: dict[str, Any] = {}
+        self._actuator_action: int | None = None
+        self._force_duration_tens: int | None = None
 
         if not where.startswith(("1", "5", "7")):
             return
@@ -245,6 +301,92 @@ class OWNEnergyEvent(OWNEvent):
                     self._dimension_value, 0
                 )
                 self._human_readable_log = f"Sensor {self._sensor} is reporting a power consumption of {self._current_month_partial_consumption} Wh up to now this month."  # pylint: disable=line-too-long
+            elif (
+                self._dimension == ACTUATOR_DIM_STATUS
+                and not self._dimension_param
+                and where.startswith("7")
+            ):
+                if len(self._dimension_value) >= 6 and all(
+                    v and v.isascii() for v in self._dimension_value[:6]
+                ):
+                    (
+                        disabled_raw,
+                        forcing_raw,
+                        threshold_raw,
+                        protection_raw,
+                        phase_raw,
+                        advanced_raw,
+                    ) = (int(v) for v in self._dimension_value[:6])
+                    if all(
+                        flag in (0, 1)
+                        for flag in (
+                            disabled_raw,
+                            forcing_raw,
+                            threshold_raw,
+                            protection_raw,
+                            phase_raw,
+                        )
+                    ):
+                        self._type = MESSAGE_TYPE_ACTUATOR_STATUS
+                        self._actuator_disabled = disabled_raw == 1
+                        self._actuator_forced = forcing_raw == 1
+                        self._actuator_below_threshold = threshold_raw == 1
+                        self._actuator_in_protection = protection_raw == 1
+                        self._actuator_local_phase_disabled = phase_raw == 1
+                        self._actuator_advanced_mode = advanced_raw
+                        self._actuator_status = {
+                            "disabled": self._actuator_disabled,
+                            "forcing": self._actuator_forced,
+                            "below_threshold": self._actuator_below_threshold,
+                            "protection": self._actuator_in_protection,
+                            "local_phase_disabled": self._actuator_local_phase_disabled,
+                            "advanced_mode": self._actuator_advanced_mode,
+                            "advanced_mode_name": ACTUATOR_ADVANCED_MODES.get(
+                                advanced_raw
+                            ),
+                        }
+                        state_desc = (
+                            "disabled" if self._actuator_disabled else "enabled"
+                        )
+                        forcing_desc = (
+                            "forced" if self._actuator_forced else "not forced"
+                        )
+                        self._human_readable_log = (
+                            f"Actuator {self.target_address} status: "
+                            f"{state_desc}, {forcing_desc}."
+                        )
+        elif self._what in ACTUATOR_WHATS and where.startswith("7"):
+            self._type = MESSAGE_TYPE_ACTUATOR_COMMAND
+            self._actuator_action = self._what
+            if self._what == ACTUATOR_ENABLE:
+                self._human_readable_log = (
+                    f"Actuator {self.target_address} enable command."
+                )
+            elif self._what == ACTUATOR_FORCE:
+                duration_tens, is_default = _parse_force_duration_param(
+                    self._what_param
+                )
+                if duration_tens is not None:
+                    self._force_duration_tens = duration_tens
+                    self._human_readable_log = (
+                        f"Actuator {self.target_address} force command for "
+                        f"{duration_tens * 10} minutes."
+                    )
+                elif is_default:
+                    self._human_readable_log = (
+                        f"Actuator {self.target_address} force command "
+                        f"(default duration)."
+                    )
+                else:
+                    raw_params = "#".join(self._what_param)
+                    self._human_readable_log = (
+                        f"Actuator {self.target_address} force command "
+                        f"({ACTUATOR_FORCE}#{raw_params})."
+                    )
+            else:
+                self._human_readable_log = (
+                    f"Actuator {self.target_address} end force command."
+                )
 
     @property
     def message_type(self) -> str | None:
@@ -336,6 +478,74 @@ class OWNEnergyEvent(OWNEvent):
                 or (self._where_param and self._where_param == ["0"])
             )
         )
+
+    @property
+    def is_disabled(self) -> bool | None:
+        """True if the actuator is disabled/shed (DIM 71 field 1 == 1), False if enabled, None if not a DIM 71 event."""
+        return self._actuator_disabled
+
+    @property
+    def is_forced(self) -> bool | None:
+        """True if the actuator is forced (DIM 71 field 2 == 1), False if not forced, None if not a DIM 71 event."""
+        return self._actuator_forced
+
+    @property
+    def is_below_threshold(self) -> bool | None:
+        """True if below threshold (DIM 71 field 3 == 1), False if above threshold (0), None if not a DIM 71 event."""
+        return self._actuator_below_threshold
+
+    @property
+    def is_in_protection(self) -> bool | None:
+        """True if in protection state (DIM 71 field 4 == 1), False if not, None if not a DIM 71 event."""
+        return self._actuator_in_protection
+
+    @property
+    def is_local_phase_disabled(self) -> bool | None:
+        """True if disabled on local phase (DIM 71 field 5 == 1), False if other phase (0), None if not a DIM 71 event."""
+        return self._actuator_local_phase_disabled
+
+    @property
+    def advanced_mode(self) -> int | None:
+        """Raw integer value of DIM 71 field 6 (0/1 from real firmware bit 2; 1/2 in WHO_18.pdf), or None."""
+        return self._actuator_advanced_mode
+
+    @property
+    def is_advanced(self) -> bool | None:
+        """True if advanced mode (1), False if basic mode (0 on real firmware or 2 per WHO_18.pdf), None otherwise."""
+        if self._actuator_advanced_mode == 1:
+            return True
+        if self._actuator_advanced_mode in (0, 2):
+            return False
+        return None
+
+    @property
+    def advanced_mode_name(self) -> str | None:
+        """'advanced' (1), 'basic' (0 or 2), or None if unknown/not a DIM 71 event."""
+        if self._actuator_advanced_mode is None:
+            return None
+        return ACTUATOR_ADVANCED_MODES.get(self._actuator_advanced_mode)
+
+    @property
+    def actuator_status(self) -> dict[str, Any]:
+        """Structured summary dictionary for a WHO 18 Dimension 71 actuator status event."""
+        return self._actuator_status
+
+    @property
+    def actuator_action(self) -> int | None:
+        """Actuator command WHAT code (71 enable, 73 force, 74 end force) if this is an actuator command event."""
+        return self._actuator_action
+
+    @property
+    def force_duration_tens(self) -> int | None:
+        """Forcing duration in tens of minutes (``#Time`` parameter of WHAT 73#Time), or None."""
+        return self._force_duration_tens
+
+    @property
+    def force_duration_minutes(self) -> int | None:
+        """Forcing duration in minutes (``force_duration_tens * 10``), or None."""
+        if self._force_duration_tens is None:
+            return None
+        return self._force_duration_tens * 10
 
     @property
     def human_readable_log(self) -> str:
@@ -434,7 +644,141 @@ def _normalize_actuator_where(where: str | int) -> str:
     return target
 
 
+_ENERGY_ACTUATOR_WHERE_RE = re.compile(r"^7([1-9][0-9]?)(?:#0)?\Z", re.ASCII)
+
+
+def _validate_energy_actuator_where(where: str | int) -> str:
+    """Validate and normalize a WHO 18 actuator WHERE to canonical ``7N#0`` (N = 1..63).
+
+    WHO_18.pdf claims ``N = 1..255``, but real gateway firmware enforces
+    ``N <= 63``: Gen 1B-3 Linux ``bt_supervisione`` gateways NACK ``N >= 64``
+    and bare-metal ``L4686SDK`` silently wraps ``N mod 64`` (addressing the
+    wrong actuator). Physical F522/F523 actuators also use ``1..63``. Gen 1B-3
+    gateways NACK bare ``7N`` without ``#0``, so ``#0`` is always appended.
+    """
+    if isinstance(where, bool) or not isinstance(where, (str, int)):
+        raise ValueError(
+            f"Invalid WHO 18 actuator WHERE address: {where!r}; expected 7N or 7N#0 (N = 1..63)"
+        )
+    target = str(where).strip()
+    match = _ENERGY_ACTUATOR_WHERE_RE.match(target)
+    if match is None or int(match.group(1)) > 63:
+        raise ValueError(
+            f"Invalid WHO 18 actuator WHERE address: {where!r}; expected 7N or 7N#0 (N = 1..63)"
+        )
+    return f"7{match.group(1)}#0"
+
+
+def _validate_force_duration_tens(duration_tens: int) -> int:
+    """Validate WHO 18 WHAT 73#Time forcing duration (1..254, in tens of minutes)."""
+    if isinstance(duration_tens, bool) or not isinstance(duration_tens, int):
+        raise ValueError(
+            f"Force duration (tens of minutes) must be an integer between 1 and 254, got {duration_tens!r}"
+        )
+    if not 1 <= duration_tens <= 254:
+        raise ValueError(
+            f"Force duration (tens of minutes) must be between 1 and 254, got {duration_tens}"
+        )
+    return duration_tens
+
+
 class OWNEnergyCommand(OWNCommand):
+    def __init__(self, data: str) -> None:
+        super().__init__(data)
+        self._force_duration_tens: int | None = None
+        where = self._where or ""
+        if not where.startswith("7"):
+            return
+        if (
+            self._dimension == ACTUATOR_DIM_STATUS
+            and self.is_dimension_request
+            and not self._dimension_param
+        ):
+            self._human_readable_log = (
+                f"Requesting actuator status from {self.target_address}."
+            )
+        elif self._what == ACTUATOR_ENABLE:
+            self._human_readable_log = f"Enabling actuator {self.target_address}."
+        elif self._what == ACTUATOR_FORCE:
+            duration_tens, is_default = _parse_force_duration_param(
+                self._what_param
+            )
+            if duration_tens is not None:
+                self._force_duration_tens = duration_tens
+                self._human_readable_log = (
+                    f"Forcing actuator {self.target_address} for "
+                    f"{duration_tens * 10} minutes."
+                )
+            elif is_default:
+                self._human_readable_log = (
+                    f"Forcing actuator {self.target_address} for default duration."
+                )
+            else:
+                raw_params = "#".join(self._what_param)
+                self._human_readable_log = (
+                    f"Forcing actuator {self.target_address} "
+                    f"({ACTUATOR_FORCE}#{raw_params})."
+                )
+        elif self._what == ACTUATOR_END_FORCE:
+            self._human_readable_log = (
+                f"Ending force on actuator {self.target_address}."
+            )
+
+    @property
+    def target_address(self) -> str:
+        """The full target address including any actuator channel suffix (#0)."""
+        if self._where and self._where_param:
+            return f"{self._where}#{'#'.join(self._where_param)}"
+        return self._where or ""
+
+    @property
+    def force_duration_tens(self) -> int | None:
+        """Forcing duration in tens of minutes (``#Time`` parameter of WHAT 73#Time), or None."""
+        return self._force_duration_tens
+
+    @property
+    def force_duration_minutes(self) -> int | None:
+        """Forcing duration in minutes (``force_duration_tens * 10``), or None."""
+        if self._force_duration_tens is None:
+            return None
+        return self._force_duration_tens * 10
+
+    @classmethod
+    def request_actuator_status(cls, where: str | int) -> OWNEnergyCommand:
+        """Request WHO 18 Dimension 71 actuator status: ``*#18*7N#0*71##`` (N = 1..63)."""
+        target = _validate_energy_actuator_where(where)
+        return cls(f"*#18*{target}*{ACTUATOR_DIM_STATUS}##")
+
+    @classmethod
+    def enable_actuator(cls, where: str | int) -> OWNEnergyCommand:
+        """Enable a WHO 18 Energy Management actuator: ``*18*71*7N#0##`` (N = 1..63)."""
+        target = _validate_energy_actuator_where(where)
+        return cls(f"*18*{ACTUATOR_ENABLE}*{target}##")
+
+    @classmethod
+    def force_actuator(
+        cls, where: str | int, duration_tens: int | None = None
+    ) -> OWNEnergyCommand:
+        """Force a WHO 18 actuator: ``*18*73*7N#0##`` or ``*18*73#<Time>*7N#0##``.
+
+        Omitting ``duration_tens`` requests the actuator's default forcing
+        duration (SCS byte ``0xFF``, e.g. 4 h on F522/F523), not indefinite
+        forcing. Passing ``duration_tens`` (1..254) requests ``duration_tens * 10``
+        minutes; ``0`` and ``255`` are rejected because firmware translates them
+        to end-force (``0x00``) and default-force (``0xFF``) respectively.
+        """
+        target = _validate_energy_actuator_where(where)
+        if duration_tens is None:
+            return cls(f"*18*{ACTUATOR_FORCE}*{target}##")
+        tens = _validate_force_duration_tens(duration_tens)
+        return cls(f"*18*{ACTUATOR_FORCE}#{tens}*{target}##")
+
+    @classmethod
+    def end_force_actuator(cls, where: str | int) -> OWNEnergyCommand:
+        """End forcing on a WHO 18 Energy Management actuator: ``*18*74*7N#0##`` (N = 1..63)."""
+        target = _validate_energy_actuator_where(where)
+        return cls(f"*18*{ACTUATOR_END_FORCE}*{target}##")
+
     @classmethod
     def start_sending_instant_power(
         cls, where: str | int, duration: int = 65, energy_type: int = 1
