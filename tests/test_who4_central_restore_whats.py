@@ -19,8 +19,8 @@ Sources, Legrand "Open Web Net Language, WHO = 4" (WHO_4 2.pdf):
   return": ``*4*3000*#0##``.
 
 Only 3100 has a plant capture (golden record
-``thermo.capture.central.restore_last_program.cu99``); 3200 and 3000 are read
-from the document alone.
+``thermo.capture.central.restore_last_program.cu99``). The firmware oracle also
+emits parameterized 3000 frames (who4-phase0-2026-12-15).
 """
 
 from __future__ import annotations
@@ -68,10 +68,13 @@ def test_the_frame_built_for_auto_on_the_99_zone_unit_reads_back_as_auto() -> No
     assert event.human_readable_log == "Zone 0's mode is set to 'auto'."
 
 
-@pytest.mark.parametrize("program", [1, 2, 3])
-def test_holiday_deactivation_names_the_program_in_its_parameter(program: int) -> None:
-    """1.6.19: the parameter is the weekly program 31PP, not a temperature."""
-    event = OWNEvent.parse(f"*4*3000#{3100 + program}*#0##")
+@pytest.mark.parametrize("base", [1100, 2100, 3100])
+@pytest.mark.parametrize("program", range(1, 17))
+def test_holiday_deactivation_names_the_program_in_its_parameter(
+    base: int, program: int
+) -> None:
+    """Exercise the library's full weekly program range for each prefix."""
+    event = OWNEvent.parse(f"*4*3000#{base + program}*#0##")
 
     assert isinstance(event, OWNHeatingEvent)
     assert event.message_type == MESSAGE_TYPE_MODE
@@ -82,6 +85,26 @@ def test_holiday_deactivation_names_the_program_in_its_parameter(program: int) -
     assert event.human_readable_log == (
         f"Zone 0's mode is set to 'auto' (program {program})."
     )
+
+
+@pytest.mark.parametrize(
+    "parameter",
+    [
+        1100, 2100, 3100,  # B7=0
+        1355, 2355, 3355,  # B7=0xFF on F461 020011 and 3488 030205
+        11255, 21255, 31255,  # B7=0xFF on MH202 010024
+    ],
+)
+def test_holiday_deactivation_without_a_valid_program(parameter: int) -> None:
+    """Phase 0 oracle, phase0-3d.tsv and phase0-2d.tsv, rows 20–25."""
+    event = OWNEvent.parse(f"*4*3000#{parameter}*#0##")
+    assert isinstance(event, OWNHeatingEvent)
+    assert event.message_type == MESSAGE_TYPE_MODE
+    assert event.mode == CLIMATE_MODE_AUTO
+    assert event.program is None
+    assert event.scenario is None
+    assert event.set_temperature is None
+    assert event.human_readable_log == "Zone 0's mode is set to 'auto'."
 
 
 def test_numbered_programs_and_scenarios_are_unchanged() -> None:

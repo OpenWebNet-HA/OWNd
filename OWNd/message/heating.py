@@ -108,6 +108,12 @@ _WHO4_HUMIDITY_REGEX = re.compile(r"[0-9]+(?:\.[0-9]+)?", re.ASCII)
 _WHO4_INT_REGEX = re.compile(r"[0-9]+", re.ASCII)
 
 
+def _weekly_program(code: int) -> int | None:
+    """Decode a weekly program from a WHAT or holiday parameter."""
+    prefix, program = divmod(code, 100)
+    return program if prefix in (11, 21, 31) and 1 <= program <= 16 else None
+
+
 def _ascii_int(value: str) -> int | None:
     """``int(value)`` when ``value`` is ASCII digits, else ``None``."""
     return int(value) if _WHO4_INT_REGEX.fullmatch(value) else None
@@ -907,13 +913,8 @@ class OWNHeatingEvent(OWNEvent):
             # program (1..16), 12xx/22xx/32xx scenario (1..16); *00 leaves
             # program/scenario None.
             if self._type == MESSAGE_TYPE_MODE:
+                self._program = _weekly_program(self._mode)
                 if (
-                    1101 <= self._mode <= 1116
-                    or 2101 <= self._mode <= 2116
-                    or 3101 <= self._mode <= 3116
-                ):
-                    self._program = self._mode % 100
-                elif (
                     1201 <= self._mode <= 1216
                     or 2201 <= self._mode <= 2216
                     or 3201 <= self._mode <= 3216
@@ -934,12 +935,16 @@ class OWNHeatingEvent(OWNEvent):
                 # 33DDD#P, as sent by set_central_holiday): the parameter is the
                 # weekly program the central unit resumes afterwards, 1101-1103 /
                 # 2101-2103 / 31PP (Legrand WHO 4 p. 56 and p. 64,
-                # "115#parameterH"); libqtdevices reads it as whatArgN(0) % 100
-                # (thermal_device.cpp:241, 286). It is not a temperature. The
-                # grammar only admits digits in a WHAT parameter (base.py
-                # _STATUS), so int() cannot fail.
-                self._program = int(self._what_param[0]) % 100
-                self._human_readable_log += f" (program {self._program})."
+                # "115#parameterH"). Check the full code before extracting PP.
+                # On holiday deactivation (3000), C1 B7=0xFF yields e.g. 1355
+                # on F461 020011 and 11255 on MH202 010024. Neither names a
+                # program, and neither should fall through to a temperature.
+                param = self._what_param[0]
+                if len(param) == 4 and param.isascii():
+                    self._program = _weekly_program(int(param))
+                if self._program is not None:
+                    self._human_readable_log += f" (program {self._program})"
+                self._human_readable_log += "."
             elif (
                 self._type == MESSAGE_TYPE_MODE
                 and self._what_param

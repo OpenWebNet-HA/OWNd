@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import re
+from typing import TypedDict
 
 WHO_LIGHTING = 1
 WHO_AUTOMATION = 2
@@ -67,6 +68,44 @@ def parse_firmware_version(
     return tuple(parts)
 
 
+_FirmwareVersion = str | tuple[int, ...] | list[int] | None
+
+
+def _firmware_string(version: _FirmwareVersion) -> str | None:
+    """Accept discovery values and the oracle's six-digit VVRRBB codes."""
+    if not version:
+        return None
+    if isinstance(version, (list, tuple)):
+        return ".".join(str(part) for part in version)
+    text = str(version)
+    if re.fullmatch(r"[0-9]{6}", text):
+        return ".".join(str(int(text[i : i + 2])) for i in (0, 2, 4))
+    return text
+
+
+class _CentralFlags(TypedDict):
+    supports_central_season_commands: bool | None
+    supports_four_zone_central: bool | None
+    has_four_zone_c1_program_offset_quirk: bool | None
+
+
+def _central_flags(
+    firmware: str | None,
+    verified: str,
+    *,
+    season: bool,
+    four_zone: bool,
+    c1_offset: bool | None,
+) -> _CentralFlags:
+    """Use the oracle build as the model default, never extrapolate to another build."""
+    matched = firmware is None or firmware == verified
+    return {
+        "supports_central_season_commands": season if matched else None,
+        "supports_four_zone_central": four_zone if matched else None,
+        "has_four_zone_c1_program_offset_quirk": c1_offset if matched else None,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class GatewayProfile:
     """Capabilities and safe defaults for an OpenWebNet gateway family."""
@@ -113,6 +152,14 @@ class GatewayProfile:
     supports_heating_actuator_status: bool | None = None
     supports_heating_humidity_request: bool | None = None
     supports_interface_zone_requests: bool | None = None
+    # own-firmware-oracle: thermo-central-mode and thermo-four-zone-central.
+    # Whether *4*{0,1,103,203}*#0## reaches SCS, irrespective of the ACK.
+    supports_central_season_commands: bool | None = field(default=None, kw_only=True)
+    # Whether #0#C preserves the central unit address C on the bus.
+    supports_four_zone_central: bool | None = field(default=None, kw_only=True)
+    # QUIRK-10 in findings/bt-termo.md: inbound D2 04 C1 subtracts one from
+    # program/scenario numbers on #0#C. F455 and MH201 lack an inbound replay.
+    has_four_zone_c1_program_offset_quirk: bool | None = field(default=None, kw_only=True)
     supported_who: tuple[int, ...] = DEFAULT_SUPPORTED_WHO
     extra_features: tuple[str, ...] = ()
     firmware_version: str | None = field(default=None, kw_only=True)
@@ -298,9 +345,11 @@ class F450Profile(GatewayProfile):
       audio (WHO 16/22), scenario (WHO 17), or energy (WHO 18) translator.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F450",
+            firmware_version=fw_str,
             command_queue_delay=0.10,
             supports_energy_instant_power=False,
             supports_audio=False,
@@ -311,6 +360,9 @@ class F450Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.0.10", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(WHO_HEATING,),
             extra_features=("BACnet/HVAC only (WHO 4 + 13/10xx)",),
         )
@@ -328,9 +380,11 @@ class F452Profile(GatewayProfile):
     pacing is copied from the MH200 because nothing is measured.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F452",
+            firmware_version=fw_str,
             command_queue_delay=0.15,
             auth_measured=False,
             audio_measured=False,
@@ -350,9 +404,11 @@ class F452VProfile(GatewayProfile):
     pacing is copied from the MH200 because nothing is measured.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F452V",
+            firmware_version=fw_str,
             command_queue_delay=0.15,
             auth_measured=False,
             audio_measured=False,
@@ -386,9 +442,11 @@ class F453Profile(GatewayProfile):
       (no HMAC).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F453",
+            firmware_version=fw_str,
             command_queue_delay=0.15,
             supports_who4_command_injection=False,
             supports_who18_response_injection=False,
@@ -396,6 +454,9 @@ class F453Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "1.1.0", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(
                 *DEFAULT_SUPPORTED_WHO,
                 WHO_ALARM,
@@ -432,18 +493,10 @@ class F453AVProfile(GatewayProfile):
       (no HMAC).
     """
 
-    def __init__(
-        self,
-        firmware_version: str | tuple[int, ...] | list[int] | None = None,
-    ) -> None:
-        if not firmware_version:
-            fw_str = None
-        elif isinstance(firmware_version, (list, tuple)):
-            fw_str = ".".join(str(p) for p in firmware_version)
-        else:
-            fw_str = str(firmware_version)
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         has_cen_plus = (
-            parse_firmware_version(firmware_version) >= _F453AV_CEN_PLUS_FIRMWARE
+            parse_firmware_version(fw_str) >= _F453AV_CEN_PLUS_FIRMWARE
         )
         base_who = DEFAULT_SUPPORTED_WHO if has_cen_plus else _DEFAULT_WITHOUT_CEN_PLUS
         super().__init__(
@@ -456,6 +509,9 @@ class F453AVProfile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "3.0.14", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(*base_who, WHO_ALARM, WHO_DOOR_ENTRY, WHO_LOCK),
             extra_features=() if has_cen_plus else ("CEN+ documented from FW 2.1.7",),
             emits_cover_pre_move_stop=True,
@@ -478,9 +534,11 @@ class F454Profile(GatewayProfile):
     reply-form frames parsed as READs). No ``bt_taskmanager`` (WHO 17 absent).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F454",
+            firmware_version=fw_str,
             max_command_sessions=4,
             max_queue_size=250,
             event_keepalive_interval=90,
@@ -494,6 +552,9 @@ class F454Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.0.51", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
             emits_cover_pre_move_stop=True,
         )
@@ -525,9 +586,11 @@ class F455Profile(GatewayProfile):
       ``*#4*0#0*20##`` and ``*#4*Z#N*20##`` succeed).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F455",
+            firmware_version=fw_str,
             max_command_sessions=4,
             default_command_sessions=2,
             max_queue_size=250,
@@ -539,6 +602,9 @@ class F455Profile(GatewayProfile):
             supports_general_heating_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "1.1.2", season=True, four_zone=True, c1_offset=None
+            ),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -570,9 +636,11 @@ class F459Profile(GatewayProfile):
       plant capture verifies ``*#4*Z##`` latency.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F459",
+            firmware_version=fw_str,
             max_command_sessions=4,
             max_queue_size=250,
             event_keepalive_interval=90,
@@ -588,6 +656,9 @@ class F459Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.1.5", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM, WHO_LOCK),
             emits_cover_pre_move_stop=True,
         )
@@ -607,9 +678,11 @@ class F460Profile(GatewayProfile):
     translators.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F460",
+            firmware_version=fw_str,
             max_command_sessions=4,
             command_queue_delay=0.05,
             max_queue_size=250,
@@ -626,6 +699,9 @@ class F460Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.0.12", season=True, four_zone=True, c1_offset=True
+            ),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -661,9 +737,11 @@ class F461Profile(GatewayProfile):
       NACK outright (``supports_who18_response_injection=False``).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="F461",
+            firmware_version=fw_str,
             max_command_sessions=4,
             command_queue_delay=0.05,
             max_queue_size=250,
@@ -680,6 +758,9 @@ class F461Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.0.11", season=True, four_zone=True, c1_offset=True
+            ),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -719,9 +800,11 @@ class MH200Profile(GatewayProfile):
     door-entry translator carry them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="MH200",
+            firmware_version=fw_str,
             command_queue_delay=0.15,
             max_queue_size=100,
             event_keepalive_interval=90,
@@ -732,6 +815,9 @@ class MH200Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.1.2", season=False, four_zone=False, c1_offset=False
+            ),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -780,9 +866,11 @@ class MH200NProfile(GatewayProfile):
     plants, so ``supports_general_heating_status`` is ``False``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="MH200N",
+            firmware_version=fw_str,
             command_queue_delay=0.15,
             max_queue_size=100,
             event_keepalive_interval=90,
@@ -793,6 +881,9 @@ class MH200NProfile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "1.1.8", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -836,9 +927,11 @@ class MH201Profile(GatewayProfile):
       ``*#4*0#0*20##`` and per-actuator reads rather than dropping all DIM 20 reads.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="MH201",
+            firmware_version=fw_str,
             command_queue_delay=0.10,
             max_queue_size=100,
             supports_audio=False,
@@ -849,6 +942,9 @@ class MH201Profile(GatewayProfile):
             supports_general_heating_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "3.6.44", season=True, four_zone=True, c1_offset=None
+            ),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -887,9 +983,11 @@ class MH202Profile(GatewayProfile):
     - WHO 18: Gen 2A ``bt_supervisione`` (reply-form frames parsed as READs).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="MH202",
+            firmware_version=fw_str,
             max_command_sessions=2,
             command_queue_delay=0.10,
             audio_measured=True,
@@ -903,6 +1001,9 @@ class MH202Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "1.0.24", season=True, four_zone=True, c1_offset=True
+            ),
             supported_who=(
                 *DEFAULT_SUPPORTED_WHO,
                 WHO_ALARM,
@@ -932,9 +1033,11 @@ class H4890Profile(GatewayProfile):
     instead (see OWNAlarmCommand).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="H4890",
+            firmware_version=fw_str,
             auth_measured=False,
             supported_who=(*DEFAULT_SUPPORTED_WHO, WHO_ALARM),
         )
@@ -961,16 +1064,8 @@ class H4684Profile(GatewayProfile):
          unknown firmware conservatively omits WHO 22.
     """
 
-    def __init__(
-        self,
-        firmware_version: str | tuple[int, ...] | list[int] | None = None,
-    ) -> None:
-        if not firmware_version:
-            fw_str = None
-        elif isinstance(firmware_version, (list, tuple)):
-            fw_str = ".".join(str(p) for p in firmware_version)
-        else:
-            fw_str = str(firmware_version)
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         base_who = (
             WHO_LIGHTING,
             WHO_AUTOMATION,
@@ -984,7 +1079,7 @@ class H4684Profile(GatewayProfile):
             WHO_SOUND,
         )
         has_who22 = (
-            parse_firmware_version(firmware_version) >= _H4684_WHO22_FIRMWARE
+            parse_firmware_version(fw_str) >= _H4684_WHO22_FIRMWARE
         )
         super().__init__(
             model_name="H4684",
@@ -996,6 +1091,9 @@ class H4684Profile(GatewayProfile):
             supports_heating_actuator_status=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.0.54", season=False, four_zone=False, c1_offset=False
+            ),
             supported_who=(
                 (*base_who, WHO_SOUND_DIFFUSION) if has_who22 else base_who
             ),
@@ -1021,9 +1119,11 @@ class MyHomeServer1Profile(GatewayProfile):
       captures); whether live 3.87.x routes WHO 22 is unmeasured here.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="MyHomeServer1",
+            firmware_version=fw_str,
             max_command_sessions=4,
             default_command_sessions=2,
             command_queue_delay=0.02,
@@ -1039,6 +1139,9 @@ class MyHomeServer1Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "2.82.6", season=True, four_zone=True, c1_offset=True
+            ),
             supported_who=tuple(
                 w
                 for w in DEFAULT_SUPPORTED_WHO
@@ -1077,9 +1180,11 @@ class Bticino3488Profile(GatewayProfile):
       ``openserver`` declares ``MaxClient=50``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="3488",
+            firmware_version=fw_str,
             max_command_sessions=2,
             supports_hmac=True,
             auth_measured=True,
@@ -1094,6 +1199,9 @@ class Bticino3488Profile(GatewayProfile):
             supports_heating_actuator_status=True,
             supports_heating_humidity_request=True,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "3.2.5", season=True, four_zone=True, c1_offset=True
+            ),
             supported_who=(
                 *tuple(
                     w
@@ -1122,9 +1230,11 @@ class L4686SDKProfile(GatewayProfile):
     - RX-only: WHO 0, 7, 14. Absent: WHO 3, 5, 8, 15, 17, 22, 24.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, firmware_version: _FirmwareVersion = None) -> None:
+        fw_str = _firmware_string(firmware_version)
         super().__init__(
             model_name="L4686SDK",
+            firmware_version=fw_str,
             default_port=0,
             transport_type="serial",
             default_baudrate=115200,
@@ -1138,6 +1248,9 @@ class L4686SDKProfile(GatewayProfile):
             supports_who4_command_injection=False,
             supports_heating_humidity_request=False,
             supports_interface_zone_requests=False,
+            **_central_flags(
+                fw_str, "1.20.1", season=True, four_zone=True, c1_offset=False
+            ),
             supported_who=(
                 WHO_LIGHTING,
                 WHO_AUTOMATION,
@@ -1197,28 +1310,29 @@ class GenericGatewayProfile(GatewayProfile):
 
 _GENERIC = GenericGatewayProfile()
 
-_PROFILES = {
-    "3488": Bticino3488Profile(),
-    "3578": Legrand3578Profile(),
-    "f450": F450Profile(),
-    "f452": F452Profile(),
-    "f452v": F452VProfile(),
-    "f453": F453Profile(),
-    "f453av": F453AVProfile(),
-    "f454": F454Profile(),
-    "f455": F455Profile(),
-    "f459": F459Profile(),
-    "f460": F460Profile(),
-    "f461": F461Profile(),
-    "h4684": H4684Profile(),
-    "h4890": H4890Profile(),
-    "l4686sdk": L4686SDKProfile(),
-    "mh200": MH200Profile(),
-    "mh200n": MH200NProfile(),
-    "mh201": MH201Profile(),
-    "mh202": MH202Profile(),
-    "myhomeserver1": MyHomeServer1Profile(),
+_PROFILE_FACTORIES: dict[str, Callable[[_FirmwareVersion], GatewayProfile]] = {
+    "3488": Bticino3488Profile,
+    "3578": Legrand3578Profile,
+    "f450": F450Profile,
+    "f452": F452Profile,
+    "f452v": F452VProfile,
+    "f453": F453Profile,
+    "f453av": F453AVProfile,
+    "f454": F454Profile,
+    "f455": F455Profile,
+    "f459": F459Profile,
+    "f460": F460Profile,
+    "f461": F461Profile,
+    "h4684": H4684Profile,
+    "h4890": H4890Profile,
+    "l4686sdk": L4686SDKProfile,
+    "mh200": MH200Profile,
+    "mh200n": MH200NProfile,
+    "mh201": MH201Profile,
+    "mh202": MH202Profile,
+    "myhomeserver1": MyHomeServer1Profile,
 }
+_PROFILES = {key: factory(None) for key, factory in _PROFILE_FACTORIES.items()}
 
 CANONICAL_PROFILE_ORDER = (
     "myhomeserver1",
@@ -1328,7 +1442,7 @@ _LEGRAND_SPACED_SKU_RE = re.compile(r"^[0-9] [0-9]{3} [0-9]{2}$")
 
 def get_gateway_profile(
     model_name: str | None,
-    firmware_version: str | tuple[int, ...] | list[int] | None = None,
+    firmware_version: _FirmwareVersion = None,
 ) -> GatewayProfile:
     """Resolve a model name and optional firmware version to a profile, falling back conservatively."""
     if not model_name:
@@ -1348,13 +1462,8 @@ def get_gateway_profile(
         return GenericGatewayProfile(model_name=model_name)
 
     normalized = _ALIASES.get(normalized, normalized)
-    if normalized == "3578":
-        return Legrand3578Profile(firmware_version=firmware_version)
-    if normalized == "f453av":
-        return F453AVProfile(firmware_version=firmware_version)
-    if normalized == "h4684":
-        return H4684Profile(firmware_version=firmware_version)
-    profile = _PROFILES.get(normalized)
-    if profile is not None:
-        return profile
+    if normalized in _PROFILES:
+        if firmware_version is None:
+            return _PROFILES[normalized]
+        return _PROFILE_FACTORIES[normalized](firmware_version)
     return GenericGatewayProfile(model_name=model_name)

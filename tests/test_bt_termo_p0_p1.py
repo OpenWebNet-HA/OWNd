@@ -459,6 +459,17 @@ def test_p1_10_bticino_3488_who1013_model_128() -> None:
         ("*4*312#0215#2*#0##", CLIMATE_MODE_AUTO, None, 21.5, 2),
         ("*4*312#0215*#0##", CLIMATE_MODE_AUTO, None, 21.5, None),
         ("*4*110#0215*#0##", CLIMATE_MODE_HEAT, SEASON_HEATING, 21.5, None),
+        # who4-phase0-2026-12-15, rows 34, 39–40. C1 hours on MH202 010024.
+        ("*4*112#0220#2*#0#1##", CLIMATE_MODE_HEAT, SEASON_HEATING, 22.0, 2),
+        ("*4*212#0220#2*#0#1##", CLIMATE_MODE_COOL, SEASON_CONDITIONING, 22.0, 2),
+        ("*4*312#0230#3*#0#1##", CLIMATE_MODE_AUTO, None, 23.0, 3),
+        # C1 hours on F461 020011 and 3488 030205.
+        ("*4*112#0220#02*#0#1##", CLIMATE_MODE_HEAT, SEASON_HEATING, 22.0, 2),
+        ("*4*212#0220#02*#0#1##", CLIMATE_MODE_COOL, SEASON_CONDITIONING, 22.0, 2),
+        ("*4*312#0230#03*#0#1##", CLIMATE_MODE_AUTO, None, 23.0, 3),
+        # C0 carries no hours (rows 29–30).
+        ("*4*112#0220*#0#1##", CLIMATE_MODE_HEAT, SEASON_HEATING, 22.0, None),
+        ("*4*212#0220*#0#1##", CLIMATE_MODE_COOL, SEASON_CONDITIONING, 22.0, None),
     ],
 )
 def test_p1_11_timed_manual_hours_parsed(
@@ -477,3 +488,5 @@ def test_p1_11_timed_manual_hours_parsed(
     assert event.timed_manual_hours == hours
     if hours is not None:
         assert f"for {hours}h." in event.human_readable_log
+    else:
+        assert event.human_readable_log.endswith(f"at {temp}°C.")

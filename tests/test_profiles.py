@@ -746,6 +746,77 @@ def test_h4684_profile_firmware_gated_who22() -> None:
     assert fw6_tuple.supports_who(WHO_SOUND_DIFFUSION) is True
 
 
+@pytest.mark.parametrize(
+    ("model", "code", "season", "four_zone", "offset"),
+    [
+        ("H4684", "020054", False, False, False),
+        ("MH200", "020102", False, False, False),
+        ("F453", "010100", True, True, False),
+        ("F453AV", "030014", True, True, False),
+        ("MH200N", "010108", True, True, False),
+        ("F450", "020010", True, True, False),
+        ("F454", "020051", True, True, False),
+        ("F459", "020105", True, True, False),
+        ("MH202", "010024", True, True, True),
+        ("F460", "020012", True, True, True),
+        ("F461", "020011", True, True, True),
+        ("MyHomeServer1", "028206", True, True, True),
+        ("3488", "030205", True, True, True),
+        ("F455", "010102", True, True, None),
+        ("MH201", "030644", True, True, None),
+        ("L4686SDK", "012001", True, True, False),
+    ],
+)
+def test_central_capabilities_for_verified_build_and_model_default(
+    model: str, code: str, season: bool, four_zone: bool, offset: bool | None
+) -> None:
+    """WHO 4 oracle suites and QUIRK-10 in findings/bt-termo.md."""
+    parts = tuple(int(code[i : i + 2]) for i in (0, 2, 4))
+    dotted = ".".join(map(str, parts))
+    for version in (None, code, dotted, parts, list(parts)):
+        profile = get_gateway_profile(model, version)
+        assert profile.firmware_version == (dotted if version else None)
+        assert profile.supports_central_season_commands is season
+        assert profile.supports_four_zone_central is four_zone
+        assert profile.has_four_zone_c1_program_offset_quirk is offset
+
+
+@pytest.mark.parametrize("model", ["F452", "F452V", "H4890", "Generic", None])
+def test_unmeasured_central_capabilities(model: str | None) -> None:
+    profile = get_gateway_profile(model)
+    assert profile.supports_central_season_commands is None
+    assert profile.supports_four_zone_central is None
+    assert profile.has_four_zone_c1_program_offset_quirk is None
+
+
+@pytest.mark.parametrize(
+    ("model", "firmware"),
+    [
+        ("H/L4684", "6.0.11"),
+        ("F461", "9.9.9"),
+        ("F461", "unknown"),
+        ("MHS1", "3.87.13"),
+        ("F453", "2.0.10"),
+        ("573992", "2.1.7"),
+        ("F455", "1.0.76"),
+        ("MH201", "3.3.6"),
+    ],
+)
+def test_other_firmware_keeps_existing_profile_but_omits_central_evidence(
+    model: str, firmware: str
+) -> None:
+    default = get_gateway_profile(model)
+    profile = get_gateway_profile(model, firmware)
+    assert type(profile) is type(default)
+    assert profile.firmware_version == firmware
+    assert profile.supports_central_season_commands is None
+    assert profile.supports_four_zone_central is None
+    assert profile.has_four_zone_c1_program_offset_quirk is None
+    assert profile.supports_heating_actuator_status is default.supports_heating_actuator_status
+    assert default.supports_central_season_commands is not None
+    assert get_gateway_profile(model) == default
+
+
 def test_profile_injection_capability_flags() -> None:
     """Verify injection capability flags against live F461 and binary backtraces."""
     # Gen D bt_termo (#0 write supported) + bt_supervisione (WHO 18 reply-form

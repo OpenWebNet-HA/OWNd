@@ -596,8 +596,14 @@ def test_verify_gateway_profiles_oracle(tmp_path: Path, monkeypatch: pytest.Monk
     oracle_file = tmp_path / "oracle.json"
     oracle_file.write_text(json.dumps(fake_oracle), encoding="utf-8")
 
-    # Also patch F454Profile.auth_measured to False temporarily to exercise all violation branches
-    monkeypatch.setattr(profiles_mod.F454Profile, "auth_measured", False)
+    # Firmware lookups construct a fresh profile. Inject drift at the lookup
+    # boundary so the test is independent of profile caching and frozen fields.
+    def lookup(model: str, firmware: str) -> profiles_mod.GatewayProfile:
+        if model == "F454":
+            return profiles_mod.GatewayProfile(model, firmware_version=firmware, auth_measured=False)
+        return profiles_mod.get_gateway_profile(model, firmware)
+
+    monkeypatch.setattr("scripts.sync_documentation.get_gateway_profile", lookup)
 
     violations = verify_gateway_profiles_oracle(oracle_file)
     assert any("auth_measured=False" in v for v in violations)
