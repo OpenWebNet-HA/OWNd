@@ -426,7 +426,7 @@ class OWNGatewayEvent(OWNEvent):
             # 2026-10-24; MyHOME#799). Only that shape is decoded: the general
             # '*'-separated form (*#13**27*70*52*54*49##) and a single code
             # without '#' are not a model name. The frame pattern
-            # (``_HASH_VALUE_REPLIES``, ASCII digits only) admits the shape;
+            # (``_SPECIAL_VALUE_REPLIES``, ASCII digits only) admits the shape;
             # every code must name a printable ASCII character, else
             # model_name stays None.
             codes = self._dimension_value[0].split("#")

@@ -399,9 +399,98 @@ def test_advanced_stop_without_level(frame: str) -> None:
     assert event.human_readable_log == "Cover 0 stopped."
 
 
-@pytest.mark.parametrize("frame", ["*#2*52*10*-1*10##", "*#2*52*#11*10*-1##", "*#1*52*10*10*-1##"])
+@pytest.mark.parametrize(
+    ("frame", "where", "direction"),
+    [
+        ("*2*11#100#001#1*0##", "0", "opening"),
+        ("*2*12#100#001#1*0##", "0", "closing"),
+        ("*2*13*05##", "05", "opening"),
+        ("*2*14*05##", "05", "closing"),
+        ("*#2*0*10*11##", "0", "opening"),
+        ("*#2*0*10*12##", "0", "closing"),
+        ("*#2*0*10*13##", "0", "opening"),
+        ("*#2*0*10*14##", "0", "closing"),
+        ("*#2*52#4#02*10*11**001*0##", "52 on interface 02", "opening"),
+    ],
+)
+def test_advanced_movement_without_level(frame: str, where: str, direction: str) -> None:
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNAutomationEvent)
+    assert event.raw_position is event.current_position is None
+    assert not event.is_position_unknown and not event.position_clamped
+    assert event.is_opening is (direction == "opening")
+    assert event.is_closing is (direction == "closing")
+    assert event.is_closed is False
+    assert event.human_readable_log == f"Cover {where} is {direction}."
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "*#2*52*10*-1*10##", "*#2*52*#11*10*-1##", "*#1*52*10*10*-1##",
+        "*#2*52*10*10*-0*001*0##", "*#2*52*10*10*-00##", "*#2*52*10*10*-0##",
+    ],
+)
 def test_negative_level_exception_is_scoped(frame: str) -> None:
     assert OWNMessage.parse(frame) is None
+
+
+@pytest.mark.parametrize("token", ["-1", "-01", "-0001"])
+def test_negative_shutter_level_is_receive_only(token: str) -> None:
+    frame = f"*#2*52*10*10*{token}##"
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNAutomationEvent) and event.is_valid
+    assert event.raw_position == -1
+    assert event.current_position is None
+    assert event.is_position_unknown and not event.position_clamped
+    command = OWNCommand.parse(frame)
+    assert isinstance(command, OWNAutomationCommand) and not command.is_valid
+
+
+@pytest.mark.parametrize(
+    ("frame", "state", "level", "position"),
+    [
+        ("*#2*52*10**102##", None, 102, None),
+        ("*#2*52*10*99*252##", 99, 252, None),
+        ("*#2*52*10*15*101##", 15, 101, None),
+        ("*#2*22#4#02*10*55*0##", 55, 0, 0),
+        ("*#2*52*10**100##", None, 100, 100),
+    ],
+)
+def test_shutter_drift_requires_documented_status(
+    frame: str, state: int | None, level: int, position: int | None
+) -> None:
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNAutomationEvent)
+    assert event.state == state
+    assert event.raw_position == level
+    assert event.current_position == position
+    assert event.is_position_unknown is (position is None)
+    assert not event.position_clamped
+
+
+@pytest.mark.parametrize(
+    ("token", "level"), [("0000000040", 40), ("00000000040", None), ("４０", None)]
+)
+def test_shutter_level_requires_bounded_ascii_digits(token: str, level: int | None) -> None:
+    event = OWNMessage.parse(f"*#2*52*10*10*{token}##")
+    assert isinstance(event, OWNAutomationEvent)
+    assert event.raw_position == event.current_position == level
+    assert event.is_position_unknown is (level is None)
+
+
+@pytest.mark.parametrize("index", range(4), ids=["state", "level", "priority", "info"])
+def test_oversized_shutter_field_is_isolated(index: int) -> None:
+    fields = ["10", "40", "001", "14"]
+    fields[index] = "9" * 5000
+    event = OWNMessage.parse(f"*#2*52*10*{'*'.join(fields)}##")
+    assert isinstance(event, OWNAutomationEvent)
+    expected: list[int | None] = [10, 40, 1, 14]
+    expected[index] = None
+    assert [event.state, event.raw_position, event._priority, event._info] == expected
+    assert event.current_position == expected[1]
+    assert event.is_position_unknown is (index == 1)
+    assert not event.position_clamped
 
 
 def test_lighting_what_19_is_an_anomaly_state() -> None:

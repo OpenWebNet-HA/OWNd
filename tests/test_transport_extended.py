@@ -10,9 +10,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from serialx import SerialException
 
-from OWNd.connection import OWNGateway
+from OWNd.connection import OWNCommandSession, OWNGateway
 from OWNd.exceptions import OWNNackError, OWNProtocolError, OWNTimeoutError
-from OWNd.message import OWNEvent, OWNGatewayCommand, OWNGatewayEvent, OWNMessage
+from OWNd.message import (
+    OWNAutomationCommand,
+    OWNAutomationEvent,
+    OWNEvent,
+    OWNGatewayCommand,
+    OWNGatewayEvent,
+    OWNMessage,
+)
 from OWNd.profiles import Legrand3578Profile
 from OWNd.transport.base import OWNTransport
 from OWNd.transport.serial import AsyncSerialTransport
@@ -98,6 +105,41 @@ def test_base_transport_listeners():
 @pytest.fixture
 def dummy_gateway():
     return OWNGateway({"address": "127.0.0.1", "port": 20000, "password": "1234"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["tcp", "serial"])
+async def test_negative_shutter_level_cannot_be_sent(dummy_gateway, transport):
+    writer = MagicMock()
+    if transport == "tcp":
+        session = OWNCommandSession(gateway=dummy_gateway)
+        reader = asyncio.StreamReader()
+        session._stream_reader = reader
+        session._stream_writer = writer
+        writer.drain = AsyncMock(side_effect=lambda: reader.feed_data(b"*#*1##"))
+    else:
+        session = AsyncSerialTransport("/dev/null")
+        session._connected = True
+        session._writer = writer
+        writer.drain = AsyncMock(side_effect=lambda: session._process_frame("*#*1##"))
+
+    frame = "*#2*52*10*10*-1##"
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNAutomationEvent)
+    for message in (frame, event):
+        assert await session.send(message) is None
+        assert isinstance(session.last_error, OWNProtocolError)
+        assert session.last_error.reason == "invalid_frame"
+        with pytest.raises(OWNProtocolError) as exc:
+            await session.send(message, raise_on_error=True)
+        assert exc.value.reason == "invalid_frame"
+        assert exc.value.frame == frame
+        writer.write.assert_not_called()
+
+    report = OWNAutomationCommand.report_shutter_level("52", 40)
+    assert await session.send(report, raise_on_error=True) is True
+    assert session.last_error is None
+    writer.write.assert_called_once_with(b"*#2*52*10*10*40*0*0##")
 
 
 @pytest.mark.asyncio
@@ -2025,8 +2067,6 @@ async def test_serial_busy_status_quirk_demux_redaction_and_tcp_timeout(caplog):
             await reader_task
 
     # 4. High #10: AsyncTcpTransport & OWNCommandSession timeout > COMMAND_TIMEOUT + last_error recording
-    from OWNd.connection import OWNCommandSession
-
     gw_tcp = OWNGateway({"address": "127.0.0.1", "port": 20000})
     tcp_t = AsyncTcpTransport(gateway=gw_tcp)
     # Event session last_error fallback when command session has no error

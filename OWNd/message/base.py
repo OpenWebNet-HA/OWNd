@@ -7,7 +7,7 @@ import contextvars
 import importlib
 import re
 import sys
-from typing import Any
+from typing import Any, TypeGuard
 
 _EVENT_DISPATCH: dict[int, Callable[[str], OWNEvent]] = {}
 _COMMAND_DISPATCH: dict[int, Callable[[str], OWNCommand]] = {}
@@ -22,6 +22,16 @@ _PARSE_STATUS_REPLY_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
 def get_parse_gateway() -> Any:
     """Return the active gateway context during ``OWNMessage.parse`` / ``OWNEvent.parse``."""
     return _PARSE_GATEWAY_CTX.get()
+
+
+def _is_valid_outbound_frame(message: OWNMessage | None, frame: str) -> TypeGuard[OWNMessage]:
+    """Check the wire text too, since callers can pass a valid receive-only event."""
+    return (
+        message is not None
+        and message.is_valid
+        and not isinstance(message, OWNSignaling)
+        and OWNMessage._SIGNED_WHO2_DIM10_REPLY.match(frame) is None
+    )
 
 
 def _has_zigbee_context(gateway: Any) -> bool:
@@ -158,15 +168,15 @@ class OWNMessage:
     _DIMENSION_REQUEST_REPLY = re.compile(
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
     )  #  *#WHO*WHERE*DIMENSION*VAL1*VALn##
+    # Receive only: a strictly negative WHO 2 DIM 10 level means unknown.
+    _SIGNED_WHO2_DIM10_REPLY = re.compile(
+        r"^\*#(?P<who>2)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)"
+        r"\*(?P<dimension>10)(?P<dimension_param>)(?P<dimension_value>\*\d+\*-0*[1-9]\d*(?:\*\d+){0,2})##$",
+        re.ASCII,
+    )
     # Exceptions to unsigned numeric dimension values, scoped to each reply.
     _SPECIAL_VALUE_REPLIES = (
-        # WHO 2 DIM 10: report a malformed negative level as unknown. Do
-        # not accept signed values in other fields or in outbound writes.
-        re.compile(
-            r"^\*#(?P<who>2)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)"
-            r"\*(?P<dimension>10)(?P<dimension_param>)(?P<dimension_value>\*\d+\*-\d+(?:\*\d+){0,2})##$",
-            re.ASCII,
-        ),
+        _SIGNED_WHO2_DIM10_REPLY,
         # *#4*WHERE*14*#TTTT*M##: setpoint with a '#' prefix (MyHOME#139).
         # Exactly the dimension 14 shape: one '#', a four-digit temperature
         # (first digit 0 or 1, as _WHO4_TEMP_REGEX) and at most one mode
@@ -320,6 +330,8 @@ class OWNMessage:
             self._dimension_value = match.group("dimension_value").split("*")[1:]
 
         elif match := self._match_special_value_reply(self._raw):
+            if isinstance(self, OWNCommand) and match.re is self._SIGNED_WHO2_DIM10_REPLY:
+                return
             self._is_valid_message = True
             self._match = match
             self._family = "EVENT"
