@@ -17,6 +17,7 @@ from OWNd.connection import OWNCommandSession, OWNGateway
 from OWNd.exceptions import OWNNackError
 from OWNd.message import (
     OWNAutomationCommand,
+    OWNAutomationEvent,
     OWNCommand,
     OWNEnergyCommand,
     OWNGatewayCommand,
@@ -150,3 +151,8 @@ async def zigbee_serial_contract() -> tuple[str | None, bool, tuple[int, int, in
     except SerialException:
         pass
     return zb_where, is_zb, serial_transport.firmware_version_tuple
+
+
+def shutter_diagnostics(event: OWNAutomationEvent) -> tuple[int | None, bool]:
+    """Read the unadjusted level and whether the decoder corrected drift."""
+    return event.raw_position, event.position_clamped

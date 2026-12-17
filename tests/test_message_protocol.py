@@ -354,21 +354,54 @@ def test_shutter_level_255_is_an_unknown_position() -> None:
     assert known.is_position_unknown is False
 
 
-def test_shutter_level_outside_0_100_is_an_unknown_position() -> None:
-    # Same rule as MyHOME#430: anything outside 0-100 is not a level.
-    stopped = OWNAutomationEvent("*#2*0112*10*10*150*001*0##")
-    closing = OWNAutomationEvent("*#2*0112*10*12*101*001*0##")
-    closed = OWNAutomationEvent("*#2*0112*10*10*0*001*0##")
+@pytest.mark.parametrize("where", ["52", "52#4#02"])
+@pytest.mark.parametrize("suffix", ["", "*001*0"])
+@pytest.mark.parametrize("state", [10, 11, 12, 13, 14])
+@pytest.mark.parametrize(
+    ("level", "position"),
+    [
+        (-1, None), (0, 0), (1, 1), (99, 99), (100, 100),
+        (101, 100), (102, 100), (125, 100), (126, None), (150, None),
+        (230, None), (231, 0), (252, 0), (254, 0), (255, None), (256, None),
+    ],
+)
+def test_shutter_end_stop_drift(where: str, suffix: str, state: int, level: int, position: int | None) -> None:
+    event = OWNMessage.parse(f"*#2*{where}*10*{state}*{level}{suffix}##")
+    assert isinstance(event, OWNAutomationEvent)
+    clamped = position is not None and position != level
+    assert event.raw_position == level
+    assert event.position_clamped is clamped
+    assert event.is_position_unknown is (position is None)
+    assert event.current_position == position
+    assert event.is_opening is (state in (11, 13))
+    assert event.is_closing is (state in (12, 14))
+    assert event.is_closed is (False if state != 10 else None if position is None else position == 0)
 
-    assert stopped.current_position is None
-    assert stopped.is_position_unknown is True
-    assert "unknown position" in stopped.human_readable_log
-    assert closing.current_position is None
-    assert closing.is_closing is True
-    assert "closing from an unknown position" in closing.human_readable_log
-    assert closed.current_position == 0
-    assert closed.is_closed is True
-    assert closed.is_position_unknown is False
+    name = "Cover 52" if where == "52" else "Cover 52 on interface 02"
+    note = f" (raw level {level} clamped to {position}%)" if clamped else ""
+    if state == 10:
+        if position is None:
+            action = "stopped at an unknown position"
+        else:
+            action = "closed" if position == 0 else f"opened at {position}%"
+    else:
+        direction = "opening" if state in (11, 13) else "closing"
+        start = "an unknown position" if position is None else f"initial position {position}"
+        action = f"{direction} from {start}"
+    assert event.human_readable_log == f"{name} is {action}{note}."
+
+
+@pytest.mark.parametrize("frame", ["*2*10#001#1*0##", "*#2*0*10*10##"])
+def test_advanced_stop_without_level(frame: str) -> None:
+    event = OWNAutomationEvent(frame)
+    assert event.raw_position is event.current_position is event.is_closed is None
+    assert not event.is_position_unknown and not event.position_clamped
+    assert event.human_readable_log == "Cover 0 stopped."
+
+
+@pytest.mark.parametrize("frame", ["*#2*52*10*-1*10##", "*#2*52*#11*10*-1##", "*#1*52*10*10*-1##"])
+def test_negative_level_exception_is_scoped(frame: str) -> None:
+    assert OWNMessage.parse(frame) is None
 
 
 def test_lighting_what_19_is_an_anomaly_state() -> None:

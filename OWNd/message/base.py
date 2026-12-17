@@ -158,9 +158,15 @@ class OWNMessage:
     _DIMENSION_REQUEST_REPLY = re.compile(
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
     )  #  *#WHO*WHERE*DIMENSION*VAL1*VALn##
-    # Dimension replies with a '#' inside a value, accepted only in the shapes
-    # gateways are known to send; the WHO decoder reads the value.
-    _HASH_VALUE_REPLIES = (
+    # Exceptions to unsigned numeric dimension values, scoped to each reply.
+    _SPECIAL_VALUE_REPLIES = (
+        # WHO 2 DIM 10: report a malformed negative level as unknown. Do
+        # not accept signed values in other fields or in outbound writes.
+        re.compile(
+            r"^\*#(?P<who>2)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)"
+            r"\*(?P<dimension>10)(?P<dimension_param>)(?P<dimension_value>\*\d+\*-\d+(?:\*\d+){0,2})##$",
+            re.ASCII,
+        ),
         # *#4*WHERE*14*#TTTT*M##: setpoint with a '#' prefix (MyHOME#139).
         # Exactly the dimension 14 shape: one '#', a four-digit temperature
         # (first digit 0 or 1, as _WHO4_TEMP_REGEX) and at most one mode
@@ -313,7 +319,7 @@ class OWNMessage:
             self._dimension_param = (match.group("dimension_param") or "").split("#")[1:]
             self._dimension_value = match.group("dimension_value").split("*")[1:]
 
-        elif match := self._match_hash_value_reply(self._raw):
+        elif match := self._match_special_value_reply(self._raw):
             self._is_valid_message = True
             self._match = match
             self._family = "EVENT"
@@ -326,8 +332,8 @@ class OWNMessage:
             self._dimension_value = match.group("dimension_value").split("*")[1:]
 
     @classmethod
-    def _match_hash_value_reply(cls, data: str) -> re.Match[str] | None:
-        for pattern in cls._HASH_VALUE_REPLIES:
+    def _match_special_value_reply(cls, data: str) -> re.Match[str] | None:
+        for pattern in cls._SPECIAL_VALUE_REPLIES:
             if match := pattern.match(data):
                 return match
         return None
@@ -366,7 +372,7 @@ class OWNMessage:
             or cls._DOOR_ENTRY_SHORT.match(data)
             or cls._GATEWAY_EMPTY_WHERE_EVENT.match(data)
             or cls._DIMENSION_REQUEST_REPLY.match(data)
-            or cls._match_hash_value_reply(data)
+            or cls._match_special_value_reply(data)
         ):
             return OWNEvent.parse(
                 data, gateway=gateway, is_status_reply=is_status_reply
