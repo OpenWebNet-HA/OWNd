@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from packaging.version import Version
 import pytest
 
 import OWNd
@@ -17,9 +18,9 @@ from OWNd.transport.serial import (
 )
 
 
-def test_version_210b4() -> None:
-    """Verify OWNd.__version__ is bumped to 2.1.0b4."""
-    assert OWNd.__version__ == "2.1.0b4"
+def test_version_at_least_210b4() -> None:
+    """Verify OWNd.__version__ is at least 2.1.0b4 (now 2.1.0 GA)."""
+    assert Version(OWNd.__version__) >= Version("2.1.0b4")
 
 
 def test_serial_lazy_exports_and_gateway_property() -> None:

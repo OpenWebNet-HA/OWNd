@@ -4,6 +4,20 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-17
+
+Stable `2.1.0` release consolidating all `2.1.0b1`–`2.1.0b4` OpenZigBee, serial transport, `WHO = 18` load-control, `WHO = 22` audio, and `WHO = 4` gateway-profile enhancements since `2.0.3`:
+
+### Added
+- **WHO 18 Load-Control Actuators (`OWNEnergyEvent`, `OWNEnergyCommand`, `#197`)**:
+  - Parsed `Dimension 71` load-control actuator status reports (`*#18*7N#0*71*...##`) with binary flag validation and `WHERE 7N` family bounds.
+  - Added `OWNEnergyCommand` builders for `WHAT 71` (Enable), `WHAT 73` (Force, with parameter guards), and `WHAT 74` (End-force) load-control actuator commands.
+- **WHO 4 Generation-Based Gateway Capability Flags (`GatewayProfile`, `OWNHeatingEvent`, `#199`)**:
+  - Added explicit `thermo_generation` classification on `GatewayProfile` and derived `supports_central_season_commands`, `supports_four_zone_central`, and `has_four_zone_c1_program_offset_quirk` from a single generation-to-flags table with firmware-proven thresholds (`H4684 >= 6.0.0`, `F454 < 2.0.0`), preserving protections when physical field firmwares report their `WHO = 13` version.
+  - Guarded `OWNHeatingEvent` `WHAT 3000#` weekly-program parameter parsing and unified `Legrand3578Profile` firmware normalization through `_firmware_string()`.
+- **OpenZigBee `3578` / `088328` Serial Support, `WHO = 22` Area Turn-Off & Offline `DIM 66` Decoding (`#183`, `#198`, `#200`, `#201`)**:
+  - Includes all `Legrand3578Profile`, `AsyncSerialTransport` (`serialx>=1.8.2`), context-gated `#9` OpenZigBee addressing, `WHO = 13` `DIM 66`/`67` inventory & lifecycle events, `OWNd.transport.serial` public `list_serial_ports`/`SerialException`/`gateway` exports, and `OWNSoundDiffusionCommand.turn_off_area()` enhancements detailed under `2.1.0b1`–`2.1.0b4` below.
+
 ## [2.1.0b4] - 2026-12-15
 
 ### Added
