@@ -30,7 +30,11 @@ long-standing behaviour and is not changed on the strength of these notes):
   DIMENSION 10 only, so they stay undecoded in ``what_param``.
 - ``dimensions.md``: DIMENSION 10 is ``STATUS*LEVEL*PRIORITY*INFO`` (level
   ``255`` = unknown position; info ``0`` normal, ``12`` PUL + disabled, ``13``
-  disabled, ``14`` command not executed, ``15`` PUL); DIMENSION 11 is the
+  disabled, ``14`` command not executed, ``15`` PUL). For status 10..14,
+  ``OWNAutomationEvent`` clamps bounded end-stop drift (101..125 to 100,
+  231..254 to 0), keeping 126..230 and 255 unknown. It exposes
+  ``raw_position`` and ``position_clamped`` and preserves the raw wire level
+  in ``human_readable_log`` when clamping. DIMENSION 11 is the
   go-to-level write ``*#2*WHERE*#11#PRIORITY*LEVEL##``. ``WHO_2.pdf``
   §3.0.7.1 publishes the event-session form as
   ``*#2*WHERE*#11#PRIORITY#LEVEL*TYPE##`` (LEVEL as the second ``#``
@@ -63,6 +67,22 @@ from .base import (
     require_address_where,
 )
 
+_SHUTTER_LEVEL_MIN = 0
+_SHUTTER_LEVEL_MAX = 100
+_SHUTTER_DRIFT_MAX_OVER = 125
+_SHUTTER_DRIFT_MIN_UNDER = 231
+_SHUTTER_LEVEL_UNKNOWN = 255
+
+
+def _shutter_field(values: list[str], index: int) -> int | None:
+    """Bound each DIMENSION 10 field independently before converting it."""
+    if index >= len(values):
+        return None
+    token = values[index]
+    if not isinstance(token, str) or not re.fullmatch(r"-?[0-9]{1,10}", token):
+        return None
+    return int(token)
+
 
 class OWNAutomationEvent(OWNEvent):
     """A WHO 2 movement event or DIMENSION 10 status reply.
@@ -78,6 +98,7 @@ class OWNAutomationEvent(OWNEvent):
         super().__init__(data)
 
         self._state = None
+        self._raw_position = None
         self._position = None
         self._position_unknown = False
         self._priority = None
@@ -90,34 +111,28 @@ class OWNAutomationEvent(OWNEvent):
             self._state = self._what
 
         if self._dimension == 10:
-            try:
-                self._state = (
-                    int(self._dimension_value[0])
-                    if len(self._dimension_value) > 0 and self._dimension_value[0]
-                    else None
-                )
-                self._position = (
-                    int(self._dimension_value[1])
-                    if len(self._dimension_value) > 1 and self._dimension_value[1]
-                    else None
-                )
-                # shutterLevel is 0-100; 255 means "unknown position" and
-                # anything else out of range is treated the same way.
-                if self._position is not None and not 0 <= self._position <= 100:
-                    self._position = None
-                    self._position_unknown = True
-                self._priority = (
-                    int(self._dimension_value[2])
-                    if len(self._dimension_value) > 2 and self._dimension_value[2]
-                    else None
-                )
-                self._info = (
-                    int(self._dimension_value[3])
-                    if len(self._dimension_value) > 3 and self._dimension_value[3]
-                    else None
-                )
-            except (IndexError, TypeError, ValueError):
-                pass
+            values = self._dimension_value
+            self._state = _shutter_field(values, 0)
+            self._raw_position = _shutter_field(values, 1)
+            self._priority = _shutter_field(values, 2)
+            self._info = _shutter_field(values, 3)
+
+            # H4661M2 end-stop drift (MyHOME#1134). Only infer drift for
+            # documented shutter states. Negative drift wraps as an unsigned
+            # byte, but 0xff always means unknown.
+            level = self._raw_position
+            can_clamp = self._state in (10, 11, 12, 13, 14)
+            if level is None:
+                # Only a nonempty, undecodable field reports an unknown level.
+                self._position_unknown = len(values) > 1 and bool(values[1])
+            elif _SHUTTER_LEVEL_MIN <= level <= _SHUTTER_LEVEL_MAX:
+                self._position = level
+            elif can_clamp and _SHUTTER_LEVEL_MAX < level <= _SHUTTER_DRIFT_MAX_OVER:
+                self._position = _SHUTTER_LEVEL_MAX
+            elif can_clamp and _SHUTTER_DRIFT_MIN_UNDER <= level < _SHUTTER_LEVEL_UNKNOWN:
+                self._position = _SHUTTER_LEVEL_MIN
+            else:
+                self._position_unknown = True
 
         if self._state == 0:
             self._human_readable_log = (
@@ -130,13 +145,15 @@ class OWNAutomationEvent(OWNEvent):
             self._is_closing = False
             if self._position_unknown:
                 self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is stopped at an unknown position."  # pylint: disable=line-too-long
+            elif self._position is None:
+                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} stopped."
             elif self._position == 0:
                 self._human_readable_log = (
-                    f"Cover {self._where}{self._interface_log_text} is closed."
+                    f"Cover {self._where}{self._interface_log_text} is closed{self._clamp_text}."
                 )
                 self._is_closed = True
             else:
-                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is opened at {self._position}%."
+                self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is opened at {self._position}%{self._clamp_text}."
                 self._is_closed = False
         elif self._state == 1:
             self._human_readable_log = (
@@ -144,8 +161,10 @@ class OWNAutomationEvent(OWNEvent):
             )
             self._is_opening = True
             self._is_closing = False
-        elif self._state == 11 or self._state == 13:
-            self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is opening from {self._initial_position_text}."  # pylint: disable=line-too-long
+        elif self._state in (11, 13):
+            self._human_readable_log = (
+                f"Cover {self._where}{self._interface_log_text} is opening{self._initial_position_text}."
+            )
             self._is_opening = True
             self._is_closing = False
             self._is_closed = False
@@ -155,8 +174,10 @@ class OWNAutomationEvent(OWNEvent):
             )
             self._is_closing = True
             self._is_opening = False
-        elif self._state == 12 or self._state == 14:
-            self._human_readable_log = f"Cover {self._where}{self._interface_log_text} is closing from {self._initial_position_text}."  # pylint: disable=line-too-long
+        elif self._state in (12, 14):
+            self._human_readable_log = (
+                f"Cover {self._where}{self._interface_log_text} is closing{self._initial_position_text}."
+            )
             self._is_closing = True
             self._is_opening = False
             self._is_closed = False
@@ -164,8 +185,16 @@ class OWNAutomationEvent(OWNEvent):
     @property
     def _initial_position_text(self) -> str:
         if self._position_unknown:
-            return "an unknown position"
-        return f"initial position {self._position}"
+            return " from an unknown position"
+        if self._position is None:
+            return ""
+        return f" from initial position {self._position}{self._clamp_text}"
+
+    @property
+    def _clamp_text(self) -> str:
+        if self.position_clamped:
+            return f" (raw level {self._raw_position} clamped to {self._position}%)"
+        return ""
 
     @property
     def state(self) -> int | None:
@@ -188,8 +217,18 @@ class OWNAutomationEvent(OWNEvent):
         return self._position
 
     @property
+    def raw_position(self) -> int | None:
+        """Original DIMENSION 10 level, or None if absent or undecodable."""
+        return self._raw_position
+
+    @property
+    def position_clamped(self) -> bool:
+        """True for bounded end-stop drift (101..125 or 231..254)."""
+        return self._position is not None and self._position != self._raw_position
+
+    @property
     def is_position_unknown(self) -> bool:
-        """True when the shutter level is 255 (unknown) or outside 0-100."""
+        """True for a reported level that cannot be used or clamped."""
         return self._position_unknown
 
 

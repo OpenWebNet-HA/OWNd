@@ -40,6 +40,7 @@ from ..message import (
     is_who4_dimension_22_crash_form,
     who4_bt_termo_crash_reason,
 )
+from ..message.base import _is_valid_outbound_frame
 
 # Why every send path refuses a WHO 4 dimension 22 frame without an actuator
 # token (see ``OWNd.message.is_who4_dimension_22_crash_form``): the gateway
@@ -571,12 +572,7 @@ class OWNCommandSession(OWNSession):
             if isinstance(message, OWNMessage)
             else OWNMessage.parse(frame, gateway=self._gateway)
         )
-        is_valid_frame = (
-            msg_obj is not None
-            and msg_obj.is_valid
-            and not isinstance(msg_obj, OWNSignaling)
-        )
-        if not is_valid_frame:
+        if not _is_valid_outbound_frame(msg_obj, frame):
             err: OWNError = OWNProtocolError(
                 f"Invalid OpenWebNet frame `{frame}`",
                 frame=frame,

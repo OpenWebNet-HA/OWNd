@@ -27,7 +27,7 @@ from ..exceptions import (
     OWNTimeoutError,
 )
 from ..message import OWNGatewayCommand, OWNGatewayEvent, OWNMessage, OWNSignaling
-from ..message.base import OWNEvent, _has_zigbee_context
+from ..message.base import OWNEvent, _has_zigbee_context, _is_valid_outbound_frame
 from ..profiles import Legrand3578Profile
 from .base import OWNTransport
 
@@ -982,11 +982,7 @@ class AsyncSerialTransport(OWNTransport):
                 if isinstance(message, OWNMessage)
                 else self._parse_frame(text)
             )
-            if (
-                msg_obj is None
-                or not msg_obj.is_valid
-                or isinstance(msg_obj, OWNSignaling)
-            ):
+            if not _is_valid_outbound_frame(msg_obj, text):
                 err = OWNProtocolError(
                     f"Invalid OpenWebNet frame `{safe_text}`",
                     frame=safe_text,
