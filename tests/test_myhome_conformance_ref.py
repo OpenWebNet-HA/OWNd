@@ -260,3 +260,6 @@ def test_workflow_checks_out_the_resolved_ref_in_both_jobs():
         # No step pushes or fetches again, so no checkout leaves its token in .git/config.
         checkouts = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
         assert len(checkouts) == 2 and all(step["with"]["persist-credentials"] is False for step in checkouts)
+        install = next(step for step in steps if step.get("name") == "Install this OWNd and MyHOME's test dependencies")
+        assert "python ./OWNd/scripts/install_myhome_test_deps.py --ownd ./OWNd --myhome ./MyHOME" in install["run"]
+        assert "pip install pytest-homeassistant" not in install["run"]
