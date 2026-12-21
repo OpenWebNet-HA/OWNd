@@ -20,19 +20,24 @@ This script resolves that chicken-and-egg ordering in a single ``pip install`` p
 3. Download that ``homeassistant`` wheel with ``--no-deps`` and extract
    ``homeassistant/package_constraints.txt``.
 4. Install the harness wheel, the ``homeassistant`` wheel, and MyHOME's test dependencies
-   under ``-c package_constraints.txt``, then install the local ``OWNd`` checkout.
+   under ``-c package_constraints.txt``, then install the resolved local ``OWNd`` checkout
+   and verify its PEP 610 ``direct_url.json`` provenance.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
 import email
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
+import urllib.request
 import zipfile
 
 DEFAULT_HARNESS_REQ = "pytest-homeassistant-custom-component"
@@ -60,7 +65,14 @@ MYHOME_TEST_DEPS: tuple[str, ...] = (
 _REQ_NAME_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 _EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
 
+_OWND_PROVENANCE_PROBE = (
+    "import importlib.metadata as m, json; "
+    "d = m.distribution('OWNd'); "
+    "print(json.dumps({'version': d.version, 'direct_url': d.read_text('direct_url.json')}))"
+)
+
 Runner = Callable[[list[str]], int]
+ProvenanceVerifier = Callable[[str, Path], None]
 
 
 class InstallError(Exception):
@@ -170,7 +182,110 @@ def extract_package_constraints(ha_wheel: Path, destination: Path) -> Path:
 def default_runner(cmd: list[str]) -> int:
     """Execute ``cmd`` and return its exit code."""
     print(f"[install_myhome_test_deps] {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, check=False).returncode
+    env: dict[str, str] | None = None
+    if cmd[1:4] == ["-m", "pip", "download"] and "PIP_CONSTRAINT" in os.environ:
+        env = {k: v for k, v in os.environ.items() if k != "PIP_CONSTRAINT"}
+    return subprocess.run(cmd, check=False, env=env).returncode
+
+
+def validate_ownd_direct_url(
+    raw_direct_url: str | None,
+    expected_dir: Path,
+    *,
+    installed_version: str | None = None,
+) -> None:
+    """Validate PEP 610 ``direct_url.json`` confirms ``OWNd`` came from ``expected_dir``."""
+    expected_resolved = expected_dir.resolve()
+    expected_uri = expected_resolved.as_uri()
+    ver_label = f" ({installed_version})" if installed_version else ""
+
+    if raw_direct_url is None or not raw_direct_url.strip():
+        raise InstallError(
+            f"Installed OWNd{ver_label} has no direct_url.json "
+            f"(likely installed from PyPI instead of local checkout {expected_resolved})"
+        )
+
+    try:
+        payload = json.loads(raw_direct_url)
+    except json.JSONDecodeError as err:
+        raise InstallError(
+            f"Installed OWNd{ver_label} has invalid direct_url.json: {err}"
+        ) from err
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
+        raise InstallError(
+            f"Installed OWNd{ver_label} direct_url.json is missing a string 'url' field"
+        )
+
+    raw_url: str = payload["url"]
+    if not isinstance(payload.get("dir_info"), dict):
+        raise InstallError(
+            f"Installed OWNd{ver_label} came from {raw_url!r} "
+            f"(not a local directory install; expected {expected_uri!r})"
+        )
+
+    if raw_url == expected_uri:
+        return
+
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme == "file" and parsed.netloc in ("", "localhost"):
+        try:
+            installed_path = Path(urllib.request.url2pathname(parsed.path)).resolve()
+        except OSError:
+            installed_path = None
+        if installed_path == expected_resolved:
+            return
+
+    raise InstallError(
+        f"Installed OWNd{ver_label} came from {raw_url!r}, "
+        f"expected local checkout {expected_uri!r}"
+    )
+
+
+def verify_ownd_install(
+    python: str,
+    ownd_dir: Path,
+    *,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Verify that ``OWNd`` installed in ``python`` came from local checkout ``ownd_dir``."""
+    expected_dir = ownd_dir.resolve()
+    try:
+        res = run_cmd(
+            [python, "-P", "-c", _OWND_PROVENANCE_PROBE],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        raise InstallError(
+            f"Failed to verify OWNd install provenance via {python}: {err}"
+        ) from err
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise InstallError(
+            f"Failed to inspect installed OWNd distribution (exit {res.returncode}): {detail}"
+        )
+
+    try:
+        info = json.loads((res.stdout or "").strip())
+    except json.JSONDecodeError as err:
+        raise InstallError(
+            f"Unexpected OWNd provenance probe output: {res.stdout!r}"
+        ) from err
+
+    if not isinstance(info, dict):
+        raise InstallError(f"Unexpected OWNd provenance probe output: {info!r}")
+
+    version = info.get("version") if isinstance(info.get("version"), str) else None
+    direct_url = info.get("direct_url") if isinstance(info.get("direct_url"), str) else None
+    validate_ownd_direct_url(direct_url, expected_dir, installed_version=version)
+    print(
+        f"[install_myhome_test_deps] Verified OWNd {version or '(unknown)'} "
+        f"installed from {expected_dir}",
+        flush=True,
+    )
 
 
 def install_dependencies(
@@ -179,9 +294,15 @@ def install_dependencies(
     myhome_dir: Path,
     python: str = sys.executable,
     work_dir: Path | None = None,
-    run: Runner = default_runner,
+    run: Runner | None = None,
+    verify_ownd: ProvenanceVerifier | None = None,
 ) -> None:
     """Download Home Assistant's package constraints and install test dependencies + OWNd."""
+    runner = default_runner if run is None else run
+    verifier = verify_ownd_install if verify_ownd is None else verify_ownd
+
+    ownd_dir = ownd_dir.resolve()
+    myhome_dir = myhome_dir.resolve()
     if not (ownd_dir / "pyproject.toml").is_file():
         raise InstallError(f"OWNd checkout not found at {ownd_dir}")
 
@@ -191,7 +312,7 @@ def install_dependencies(
     with tempfile.TemporaryDirectory(prefix="myhome-ha-wheels-", dir=work_dir) as tmp:
         wheel_dir = Path(tmp)
 
-        rc = run(
+        rc = runner(
             [
                 python,
                 "-m",
@@ -210,7 +331,7 @@ def install_dependencies(
         harness_wheel = find_wheel(wheel_dir, harness_pkg)
         ha_req = read_homeassistant_requirement(harness_wheel)
 
-        rc = run(
+        rc = runner(
             [
                 python,
                 "-m",
@@ -229,7 +350,7 @@ def install_dependencies(
         ha_wheel = find_wheel(wheel_dir, "homeassistant")
         constraints_file = extract_package_constraints(ha_wheel, wheel_dir / "package_constraints.txt")
 
-        rc = run(
+        rc = runner(
             [
                 python,
                 "-m",
@@ -245,7 +366,7 @@ def install_dependencies(
         if rc != 0:
             raise InstallError(f"Failed to install constrained Home Assistant test dependencies (exit {rc})")
 
-        rc = run([python, "-m", "pip", "install", "-c", str(constraints_file), str(ownd_dir)])
+        rc = runner([python, "-m", "pip", "install", "-c", str(constraints_file), str(ownd_dir)])
         if rc != 0:
             print(
                 "::notice title=MyHOME conformance deps::"
@@ -253,9 +374,11 @@ def install_dependencies(
                 "retrying OWNd install without HA constraints.",
                 flush=True,
             )
-            rc = run([python, "-m", "pip", "install", str(ownd_dir)])
+            rc = runner([python, "-m", "pip", "install", str(ownd_dir)])
             if rc != 0:
                 raise InstallError(f"Failed to install OWNd from {ownd_dir} (exit {rc})")
+
+    verifier(python, ownd_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
