@@ -4,6 +4,18 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.1b1] - 2026-12-20
+
+### Added
+- **Bounded `WHO = 2` `DIMENSION 10` End-Stop Drift Clamping & Raw Level Telemetry (`OWNAutomationEvent`, `#203`)**:
+  - Clamps bounded `±25%` `WHO = 2 DIMENSION 10` shutter end-stop drift for documented states `10..14` (`101..125 → 100%` open, `231..254 → 0%` closed signed-byte underflow) while preserving `0..100` exact positions and keeping `126..230`, `255` (`0xFF` uncalibrated/unknown), negative levels, and values `> 255` as `is_position_unknown = True` (`current_position = None`).
+  - Exposes `raw_position` and `position_clamped` on `OWNAutomationEvent`, and appends `(raw level <N> clamped to <0|100>%)` in `human_readable_log` when clamped while leaving non-clamped logs byte-identical.
+
+### Fixed
+- **Receive-Only Signed `DIMENSION 10` Parsing & Symmetric Level-Less Logging (`OWNMessage`, `OWNAutomationEvent`, `OWNCommandSession`, `AsyncSerialTransport`, `#203`)**:
+  - Scoped negative-literal parsing strictly to receive-only `WHO = 2 DIMENSION 10` replies with non-zero magnitudes (`-0*[1-9]\d*`), rejecting signed zero (`-0` / `-00`) as `None` and rejecting signed `DIMENSION 10` replies on the outbound TCP and serial boundaries with `OWNProtocolError(reason="invalid_frame")`.
+  - Fixed level-less advanced `WHO = 2` status frames across states `10..14` (`*2*10#001#1*0##`, `*2*11#100#001#1*0##`, etc.) to leave `is_closed = None` on state `10` and omit `"None"` from `human_readable_log`.
+
 ## [2.1.0] - 2026-12-17
 
 Stable `2.1.0` release consolidating all `2.1.0b1`–`2.1.0b4` OpenZigBee, serial transport, `WHO = 18` load-control, `WHO = 22` audio, and `WHO = 4` gateway-profile enhancements since `2.0.3`:
