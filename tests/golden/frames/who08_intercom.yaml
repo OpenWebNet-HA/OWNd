@@ -98,7 +98,18 @@
   where_param: ["2"]
   source: firmware-oracle
   mcp_valid: false
-  mcp_notes: "Video Door Entry / Intercom (WHO 8): Receive-only public-riser (#2 montante) variant of bt_vct PE-underflow caller-address notification, instruction-verified in MH200_020102 bt_vct (0x0f294 + '#2##' suffix at 0x70e38 when TIPE query D2010F340102 indicates public riser) and MH202_010024 bt_vct (0x0d128)."
+  mcp_notes: "Video Door Entry / Intercom (WHO 8): Receive-only public-riser (#2 montante) variant of bt_vct PE-underflow caller-address notification, empirically verified via QEMU firmware emulation on MH200_020102 (0x0f294 + '#2##' suffix when TIPE query D2010F340102 indicates public riser), H4684_020054, and F453AV_030014 (40-byte buf at 0x1d510)."
+  roundtrip: true
+
+- id: intercom.oracle.event.caller_address.pe_overflow.mh202.2_4096
+  frame: "*8*9#1#2*2-4096##"
+  direction: event
+  who: 8
+  what: "9#1#2"
+  where: "2-4096"
+  source: firmware-oracle
+  mcp_valid: false
+  mcp_notes: "Video Door Entry / Intercom (WHO 8): Receive-only MH202_010024 WHAT 9 caller-address notification after its 20-byte WHAT 1 sprintf buffer (r6+0xe4..0xf7) overflows into int32 pe_addr (r6+0xf8) during a 0x000/0x00B PE underflow (zeroing the LSB of -4000 = 0xFFFFF060 -> 0xFFFFF000 = -4096), empirically verified via QEMU firmware emulation."
   roundtrip: true
 
 - id: intercom.oracle.event.call.pe_underflow.2_4000.to.10
@@ -110,6 +121,17 @@
   source: firmware-oracle
   mcp_valid: false
   mcp_notes: "Video Door Entry / Intercom (WHO 8): Receive-only Gen 1b (F453, F453AV, MH200N, MH202) WHAT 1 call-start variant carrying a signed bt_vct PE-underflow caller token in what_param[2] (instruction-verified in MH202_010024 bt_vct 0x0a7bc 'sub r0, r0, #0xfa0' and 0x0d088 sprintf '*%d*1#%d#%d#2%d*1%d##'); fail-closed is_incoming_call=False because raw SCS address 0x000 is outside the 4000..4095 entrance-panel range."
+  roundtrip: true
+
+- id: intercom.oracle.event.call.pe_underflow.2_4000.to.14000
+  frame: "*8*1#1#2#2-4000*14000##"
+  direction: event
+  who: 8
+  what: "1#1#2#2-4000"
+  where: "14000"
+  source: firmware-oracle
+  mcp_valid: false
+  mcp_notes: "Video Door Entry / Intercom (WHO 8): Receive-only Gen 1b (F453_010100, MH200N_010108, MH202_010024) WHAT 1 PE-underflow call-start variant formatting full 12-bit SCS callee addresses 0xFA0..0xFFF as 14000..14095 via '*1%d##', empirically verified via QEMU firmware emulation; fail-closed is_incoming_call=False."
   roundtrip: true
 
 - id: intercom.capture.req.status.11

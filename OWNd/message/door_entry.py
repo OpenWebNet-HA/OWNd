@@ -57,6 +57,20 @@ _WHO8_PE_UNDERFLOW_RE = re.compile(
     r"\A2-(?P<offset>[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000)\Z",
     re.ASCII,
 )
+_WHO8_PE_OVERFLOW_RE = re.compile(
+    r"\A2-(?P<offset>[1-9][0-9]{0,9})\Z",
+    re.ASCII,
+)
+_WHO8_PE_OVERFLOW_MAX = 2_147_483_648
+
+
+def _is_who8_pe_overflow_token(token: str) -> bool:
+    """Return True when ``token`` is an MH202 ``pe_addr`` overflow token ``2-<4001..2147483648>``."""
+    match = _WHO8_PE_OVERFLOW_RE.fullmatch(token)
+    return (
+        match is not None
+        and 4000 < int(match.group("offset")) <= _WHO8_PE_OVERFLOW_MAX
+    )
 
 
 def parse_who8_pe_underflow(token: str | None) -> int | None:
@@ -289,7 +303,7 @@ class OWNIntercomEvent(OWNEvent):
         self._session_action: str | None = None
         self._teleloop_mode: int | None = None
         self._vct_mode: int | None = None
-        self._is_riser: bool = "2" in self._where_param or (
+        self._is_riser: bool = self._where_param == ["2"] or (
             what == 1 and len(params) >= 4 and params[3] == "2"
         )
         self._caller_scs_address: int | None = None
@@ -403,14 +417,22 @@ class OWNIntercomEvent(OWNEvent):
             self._session_action = "caller_notification"
             self._caller = self._where
             self._caller_scs_address = parse_who8_pe_underflow(self._caller)
-            self._is_pe_underflow = self._caller_scs_address is not None
+            self._is_pe_underflow = (
+                self._caller_scs_address is not None
+                or _is_who8_pe_overflow_token(self._caller)
+            )
             if len(params) >= 2:
                 self._call_kind = int(params[0]) if params[0].isdigit() else None
                 self._multimedia_type = int(params[1]) if params[1].isdigit() else None
-            if self._is_pe_underflow:
+            if self._caller_scs_address is not None:
                 self._human_readable_log = (
                     f"Caller notification: {self._caller} "
                     f"(bt_vct PE underflow -> raw SCS address {self._caller_scs_address})."
+                )
+            elif self._is_pe_underflow:
+                self._human_readable_log = (
+                    f"Caller notification: {self._caller} "
+                    "(bt_vct PE underflow / pe_addr overflow)."
                 )
             else:
                 self._human_readable_log = f"Caller notification: {self._caller}."

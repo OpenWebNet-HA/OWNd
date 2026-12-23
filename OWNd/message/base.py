@@ -174,15 +174,26 @@ class OWNMessage:
     # 12-bit SCS B2 source address (0..4095) and formats it with dev=2
     # ("%d%d" / "2%d"), emitting 2-<1..4000>[#2] when the raw SCS address is
     # 0..3999 (e.g. *8*9#1#2*2-4000## on 0x000 bus power-restore glitches).
+    # On MH202_010024, formatting WHAT 1 into a 20-byte buffer placed before
+    # int32 pe_addr overflows pe_addr before WHAT 9 is emitted (e.g.
+    # *8*9#1#2*2-4096##, *8*9#1#2*2-65501##, *8*9#1#2*2-16768221#2##), so
+    # WHAT 9 accepts signed 32-bit magnitudes 1..2147483648. Gen 1b WHAT 1
+    # formats the full 12-bit callee address 0..4095 as 10..14095.
+    _WHO8_PE_UNDERFLOW_WHAT9_MAX = 2_147_483_648
     _WHO8_PE_UNDERFLOW_PATTERNS = (
         re.compile(
-            r"\A\*8\*(?P<what>1|9)(?P<what_param>#[0-9]+#[0-9]+)"
+            r"\A\*8\*(?P<what>9)(?P<what_param>#[0-9]+#[0-9]+)"
+            r"\*(?P<where>2-(?P<offset>[1-9][0-9]{0,9}))(?P<where_param>(?:#2)?)##\Z",
+            re.ASCII,
+        ),
+        re.compile(
+            r"\A\*8\*(?P<what>1)(?P<what_param>#[0-9]+#[0-9]+)"
             r"\*(?P<where>2-(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000))(?P<where_param>(?:#2)?)##\Z",
             re.ASCII,
         ),
         re.compile(
             r"\A\*8\*(?P<what>1)(?P<what_param>#[0-9]+#[0-9]+#2-(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000)(?:#2)?)"
-            r"\*(?P<where>1(?:0|[1-9][0-9]{0,2}|[1-3][0-9]{3}))(?P<where_param>)##\Z",
+            r"\*(?P<where>1(?:0|[1-9][0-9]{0,2}|[1-3][0-9]{3}|40(?:[0-8][0-9]|9[0-5])))(?P<where_param>)##\Z",
             re.ASCII,
         ),
     )
@@ -378,6 +389,11 @@ class OWNMessage:
     def _match_who8_pe_underflow_status(cls, data: str) -> re.Match[str] | None:
         for pattern in cls._WHO8_PE_UNDERFLOW_PATTERNS:
             if match := pattern.fullmatch(data):
+                if (
+                    "offset" in match.groupdict()
+                    and int(match.group("offset")) > cls._WHO8_PE_UNDERFLOW_WHAT9_MAX
+                ):
+                    return None
                 return match
         return None
 

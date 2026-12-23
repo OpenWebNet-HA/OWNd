@@ -592,6 +592,55 @@ def test_who8_bt_vct_pe_underflow_events_and_riser_flags() -> None:
         == "Intercom call to 2-4000 (kind 1, mm 2; bt_vct PE underflow -> raw SCS address 0)."
     )
 
+    # Empirical MH202_010024 20-byte sprintf buffer overflow into int32 pe_addr on WHAT 9
+    for overflow_frame, expected_where, expected_riser in (
+        ("*8*9#1#2*2-4096##", "2-4096", False),
+        ("*8*9#1#2*2-65501##", "2-65501", False),
+        ("*8*9#1#2*2-16768221##", "2-16768221", False),
+        ("*8*9#1#2*2-16768221#2##", "2-16768221", True),
+        ("*8*9#1#2*2-2147483648##", "2-2147483648", False),
+    ):
+        ev_ovf = OWNMessage.parse(overflow_frame)
+        assert isinstance(ev_ovf, OWNIntercomEvent)
+        assert str(ev_ovf) == overflow_frame
+        assert ev_ovf.who == 8
+        assert ev_ovf.what == 9
+        assert ev_ovf.where == expected_where
+        assert ev_ovf.caller == expected_where
+        assert ev_ovf.is_riser is expected_riser
+        assert ev_ovf.is_pe_underflow is True
+        assert ev_ovf.caller_scs_address is None
+        assert ev_ovf.is_incoming_call is False
+        assert (
+            ev_ovf.human_readable_log
+            == f"Caller notification: {expected_where} (bt_vct PE underflow / pe_addr overflow)."
+        )
+
+    # Empirical Gen 1b WHAT 1 full 12-bit callee addresses 14000..14095 (0xFA0..0xFFF)
+    for callee_frame, expected_callee, expected_riser in (
+        ("*8*1#1#2#2-4000*14000##", "14000", False),
+        ("*8*1#1#2#2-4000*14095##", "14095", False),
+        ("*8*1#1#2#2-4000#2*14000##", "14000", True),
+        ("*8*1#1#2#2-4000#2*14095##", "14095", True),
+    ):
+        ev_callee = OWNMessage.parse(callee_frame)
+        assert isinstance(ev_callee, OWNIntercomEvent)
+        assert str(ev_callee) == callee_frame
+        assert ev_callee.callee == expected_callee
+        assert ev_callee.is_riser is expected_riser
+        assert ev_callee.is_pe_underflow is True
+        assert ev_callee.caller_scs_address == 0
+        assert ev_callee.is_incoming_call is False
+
+    # F453/MH200N buf[20] overflow into call_kind/mm_type on WHAT 9
+    ev_f453 = OWNMessage.parse("*8*9#590952761#35*2-4000#2##")
+    assert isinstance(ev_f453, OWNIntercomEvent)
+    assert ev_f453.call_kind == 590952761
+    assert ev_f453.multimedia_type == 35
+    assert ev_f453.is_riser is True
+    assert ev_f453.is_pe_underflow is True
+    assert ev_f453.caller_scs_address == 0
+
 
 @pytest.mark.parametrize(
     "invalid_frame",
@@ -599,15 +648,18 @@ def test_who8_bt_vct_pe_underflow_events_and_riser_flags() -> None:
         "*8*9#1#2*2-0##",
         "*8*9#1#2*2-01##",
         "*8*9#1#2*2--1##",
-        "*8*9#1#2*2-4001##",
+        "*8*9#1#2*2-2147483649##",
+        "*8*9#1#2*2-9999999999##",
         "*8*9#1#2*2-4000##\n",
         "*8*9#1#2*1-4000##",
         "*8*9#1#2*2-4000#3##",
         "*8*19*2-4000##",
+        "*8*1#1#2*2-4001##",
         "*8*1#1#2#2--1*10##",
+        "*8*1#1#2#2-4001*10##",
         "*8*1#1#2#2-4000*10##\n",
         "*8*1#1#2#2-4000*20##",
-        "*8*1#1#2#2-4000*14000##",
+        "*8*1#1#2#2-4000*14096##",
         "*6*10*2-4000##",
         "*1*1*2-4000##",
     ],
@@ -622,7 +674,10 @@ def test_who8_pe_underflow_grammar_is_strictly_scoped(invalid_frame: str) -> Non
     [
         "*8*9#1#2*2-4000##",
         "*8*9#1#2*2-4000#2##",
+        "*8*9#1#2*2-4096##",
+        "*8*9#1#2*2-16768221#2##",
         "*8*1#1#2#2-4000*10##",
+        "*8*1#1#2#2-4000*14000##",
         "*8*1#1#2*2-4000##",
     ],
 )
