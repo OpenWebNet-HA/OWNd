@@ -82,6 +82,7 @@ from .door_entry import (
     PTZ_MOVE_LEFT,
     PTZ_MOVE_RIGHT,
     PTZ_MOVE_UP,
+    parse_who8_pe_underflow,
 )
 from .energy import (
     ACTUATOR_ADVANCED_MODES,
@@ -371,6 +372,7 @@ __all__ = [
     "OWNLockCommand",
     "OWNIntercomEvent",
     "OWNIntercomCommand",
+    "parse_who8_pe_underflow",
     "KIND_PE1",
     "KIND_PE2",
     "KIND_PE3",

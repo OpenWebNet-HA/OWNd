@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from .base import OWNCommand, OWNEvent, register_command_parser, register_event_parser
 
 # Call kinds
@@ -51,6 +53,29 @@ _PTZ_DIRECTIONS: dict[str, int] = {
     "right": PTZ_MOVE_RIGHT,
 }
 _PTZ_OPCODE_NAMES: dict[int, str] = {v: k for k, v in _PTZ_DIRECTIONS.items()}
+_WHO8_PE_UNDERFLOW_RE = re.compile(
+    r"\A2-(?P<offset>[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000)\Z",
+    re.ASCII,
+)
+
+
+def parse_who8_pe_underflow(token: str | None) -> int | None:
+    """Decode a legacy ``bt_vct`` ``WHO = 8`` PE-underflow token ``2-<1..4000>``.
+
+    Gen 1a (``H4684``, ``MH200``) and Gen 1b (``F453``, ``F453AV``, ``MH200N``,
+    ``MH202``) ``bt_vct`` subtract ``4000`` (``0xfa0``) unconditionally when
+    decoding a 12-bit SCS ``B2`` source address and format it with ``dev=2``
+    (``"%d%d"`` / ``"2%d"``). When the 12-bit SCS address is ``0..3999`` (such
+    as ``0x000`` during a bus power-restore glitch), ``bt_vct`` emits
+    ``2-4000``..``2-1``. Returns the raw 12-bit SCS address ``0..3999``
+    (``4000 - offset``), or ``None`` when ``token`` is not a PE-underflow token.
+    """
+    if token is None:
+        return None
+    match = _WHO8_PE_UNDERFLOW_RE.fullmatch(token)
+    if match is None:
+        return None
+    return 4000 - int(match.group("offset"))
 
 
 class OWNDoorEntryEvent(OWNEvent):
@@ -264,6 +289,11 @@ class OWNIntercomEvent(OWNEvent):
         self._session_action: str | None = None
         self._teleloop_mode: int | None = None
         self._vct_mode: int | None = None
+        self._is_riser: bool = "2" in self._where_param or (
+            what == 1 and len(params) >= 4 and params[3] == "2"
+        )
+        self._caller_scs_address: int | None = None
+        self._is_pe_underflow: bool = False
 
         if what is None:
             return
@@ -318,27 +348,37 @@ class OWNIntercomEvent(OWNEvent):
                 if len(params) >= 3:
                     self._caller = params[2]
             self._callee = self._where
+            caller_underflow = parse_who8_pe_underflow(self._caller)
+            where_underflow = parse_who8_pe_underflow(self._where)
+            self._caller_scs_address = (
+                caller_underflow if caller_underflow is not None else where_underflow
+            )
+            self._is_pe_underflow = self._caller_scs_address is not None
             self._is_pager = (
                 self._call_kind == KIND_PAGER or self._callee == BROADCAST_WHERE
             )
-            self._is_incoming_call = self._call_kind in (
-                KIND_PE1,
-                KIND_PE2,
-                KIND_PE3,
-                KIND_PE4,
+            self._is_incoming_call = (
+                self._call_kind in (KIND_PE1, KIND_PE2, KIND_PE3, KIND_PE4)
+                and not self._is_pe_underflow
             )
             self._is_internal_call = (
                 self._call_kind == KIND_INTERNAL_INTERCOM and not self._is_pager
             )
             desc = "Pager broadcast" if self._is_pager else "Intercom call"
+            underflow_note = (
+                f"; bt_vct PE underflow -> raw SCS address {self._caller_scs_address}"
+                if self._is_pe_underflow
+                else ""
+            )
             if self._caller:
                 self._human_readable_log = (
                     f"{desc} from {self._caller} to {self._callee} "
-                    f"(kind {self._call_kind}, mm {self._multimedia_type})."
+                    f"(kind {self._call_kind}, mm {self._multimedia_type}{underflow_note})."
                 )
             else:
                 self._human_readable_log = (
-                    f"{desc} to {self._callee} (kind {self._call_kind}, mm {self._multimedia_type})."
+                    f"{desc} to {self._callee} "
+                    f"(kind {self._call_kind}, mm {self._multimedia_type}{underflow_note})."
                 )
         elif what == 2:
             self._type = MESSAGE_TYPE_SESSION
@@ -362,10 +402,18 @@ class OWNIntercomEvent(OWNEvent):
             self._type = MESSAGE_TYPE_SESSION
             self._session_action = "caller_notification"
             self._caller = self._where
+            self._caller_scs_address = parse_who8_pe_underflow(self._caller)
+            self._is_pe_underflow = self._caller_scs_address is not None
             if len(params) >= 2:
                 self._call_kind = int(params[0]) if params[0].isdigit() else None
                 self._multimedia_type = int(params[1]) if params[1].isdigit() else None
-            self._human_readable_log = f"Caller notification: {self._caller}."
+            if self._is_pe_underflow:
+                self._human_readable_log = (
+                    f"Caller notification: {self._caller} "
+                    f"(bt_vct PE underflow -> raw SCS address {self._caller_scs_address})."
+                )
+            else:
+                self._human_readable_log = f"Caller notification: {self._caller}."
         elif what == 37:
             self._type = MESSAGE_TYPE_VCT_INIT
             if params and params[0].isdigit():
@@ -519,6 +567,21 @@ class OWNIntercomEvent(OWNEvent):
     def vct_mode(self) -> int | None:
         """VCT process mode parameter."""
         return self._vct_mode
+
+    @property
+    def is_riser(self) -> bool:
+        """True when the frame carries the ``#2`` public-riser (montante) qualifier."""
+        return self._is_riser
+
+    @property
+    def is_pe_underflow(self) -> bool:
+        """True when the frame carries a legacy ``bt_vct`` ``2-<1..4000>`` PE-underflow token."""
+        return self._is_pe_underflow
+
+    @property
+    def caller_scs_address(self) -> int | None:
+        """Decoded raw 12-bit SCS address ``0..3999`` for ``bt_vct`` PE-underflow frames, else ``None``."""
+        return self._caller_scs_address
 
 
 class OWNIntercomCommand(OWNCommand):

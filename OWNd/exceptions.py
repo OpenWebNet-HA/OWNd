@@ -57,6 +57,21 @@ class OWNProtocolError(OWNError):
         self.frame = frame
 
 
+def is_os_timeout_error(error: BaseException) -> bool:
+    """Return True when ``error`` is an OS socket/driver ETIMEDOUT OSError rather than an asyncio deadline.
+
+    In Python 3.11+, ``TimeoutError`` is a subclass of ``OSError`` and
+    ``asyncio.TimeoutError is TimeoutError``. Deadlines raised by
+    ``asyncio.wait_for`` / ``asyncio.timeout`` have ``errno is None``, whereas
+    kernel socket/driver timeouts (e.g. Linux TCP keepalive ``ETIMEDOUT`` /
+    Windows ``WSAETIMEDOUT`` after a gateway power cut) carry a non-``None``
+    ``errno`` or ``winerror``.
+    """
+    return isinstance(error, TimeoutError) and (
+        error.errno is not None or getattr(error, "winerror", None) is not None
+    )
+
+
 __all__ = [
     "OWNAuthError",
     "OWNConnectionError",
@@ -64,4 +79,5 @@ __all__ = [
     "OWNNackError",
     "OWNProtocolError",
     "OWNTimeoutError",
+    "is_os_timeout_error",
 ]

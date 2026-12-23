@@ -31,6 +31,7 @@ def _is_valid_outbound_frame(message: OWNMessage | None, frame: str) -> TypeGuar
         and message.is_valid
         and not isinstance(message, OWNSignaling)
         and OWNMessage._SIGNED_WHO2_DIM10_REPLY.match(frame) is None
+        and OWNMessage._match_who8_pe_underflow_status(frame) is None
     )
 
 
@@ -168,6 +169,23 @@ class OWNMessage:
     _DIMENSION_REQUEST_REPLY = re.compile(
         r"^\*#(?P<who>\d+)\*(?P<where>#?\d+)?(?P<where_param>(?:#\d+)*)?\*(?P<dimension>\d+)(?P<dimension_param>(?:#\d+)*)?(?P<dimension_value>(?:\*\d*)+)##$"  # pylint: disable=line-too-long
     )  #  *#WHO*WHERE*DIMENSION*VAL1*VALn##
+    # Receive only: legacy Gen 1a/1b bt_vct (H4684, MH200, MH200N, MH202, F453,
+    # F453AV) decode_pe_addr subtracts 4000 (0xfa0) unconditionally from the
+    # 12-bit SCS B2 source address (0..4095) and formats it with dev=2
+    # ("%d%d" / "2%d"), emitting 2-<1..4000>[#2] when the raw SCS address is
+    # 0..3999 (e.g. *8*9#1#2*2-4000## on 0x000 bus power-restore glitches).
+    _WHO8_PE_UNDERFLOW_PATTERNS = (
+        re.compile(
+            r"\A\*8\*(?P<what>1|9)(?P<what_param>#[0-9]+#[0-9]+)"
+            r"\*(?P<where>2-(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000))(?P<where_param>(?:#2)?)##\Z",
+            re.ASCII,
+        ),
+        re.compile(
+            r"\A\*8\*(?P<what>1)(?P<what_param>#[0-9]+#[0-9]+#2-(?:[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000)(?:#2)?)"
+            r"\*(?P<where>1(?:0|[1-9][0-9]{0,2}|[1-3][0-9]{3}))(?P<where_param>)##\Z",
+            re.ASCII,
+        ),
+    )
     # Receive only: a strictly negative WHO 2 DIM 10 level means unknown.
     _SIGNED_WHO2_DIM10_REPLY = re.compile(
         r"^\*#(?P<who>2)\*(?P<where>#?\d+)(?P<where_param>(?:#\d+)*)"
@@ -329,6 +347,19 @@ class OWNMessage:
             self._dimension_param = (match.group("dimension_param") or "").split("#")[1:]
             self._dimension_value = match.group("dimension_value").split("*")[1:]
 
+        elif match := self._match_who8_pe_underflow_status(self._raw):
+            if isinstance(self, OWNCommand):
+                return
+            self._is_valid_message = True
+            self._match = match
+            self._family = "EVENT"
+            self._message_type = "STATUS"
+            self._who = 8
+            self._what = int(match.group("what"))
+            self._what_param = match.group("what_param").split("#")[1:]
+            self._where = match.group("where")
+            self._where_param = match.group("where_param").split("#")[1:]
+
         elif match := self._match_special_value_reply(self._raw):
             if isinstance(self, OWNCommand) and match.re is self._SIGNED_WHO2_DIM10_REPLY:
                 return
@@ -342,6 +373,13 @@ class OWNMessage:
             self._dimension = int(match.group("dimension"))
             self._dimension_param = (match.group("dimension_param") or "").split("#")[1:]
             self._dimension_value = match.group("dimension_value").split("*")[1:]
+
+    @classmethod
+    def _match_who8_pe_underflow_status(cls, data: str) -> re.Match[str] | None:
+        for pattern in cls._WHO8_PE_UNDERFLOW_PATTERNS:
+            if match := pattern.fullmatch(data):
+                return match
+        return None
 
     @classmethod
     def _match_special_value_reply(cls, data: str) -> re.Match[str] | None:
@@ -384,6 +422,7 @@ class OWNMessage:
             or cls._DOOR_ENTRY_SHORT.match(data)
             or cls._GATEWAY_EMPTY_WHERE_EVENT.match(data)
             or cls._DIMENSION_REQUEST_REPLY.match(data)
+            or cls._match_who8_pe_underflow_status(data)
             or cls._match_special_value_reply(data)
         ):
             return OWNEvent.parse(

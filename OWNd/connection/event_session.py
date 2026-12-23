@@ -22,7 +22,7 @@ from .session import (
     _AUTH_NEGOTIATION_ERRORS,
     _FATAL_NEGOTIATION_ERRORS,
 )
-from ..exceptions import OWNAuthError
+from ..exceptions import OWNAuthError, is_os_timeout_error
 from ..message import OWNMessage
 
 
@@ -218,7 +218,11 @@ class OWNEventSession(OWNSession):
         except Exception as error:  # pylint: disable=broad-except
             if self._stream_reader is not reader:
                 return None
-            if isinstance(error, TimeoutError):
+            if (
+                isinstance(error, TimeoutError)
+                and self._inactivity_timeout is not None
+                and not is_os_timeout_error(error)
+            ):
                 self._logger.warning(
                     "%s No bus traffic for %ss; assuming stale connection, reconnecting...",
                     self._log_id,

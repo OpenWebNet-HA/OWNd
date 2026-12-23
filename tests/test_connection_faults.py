@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,12 @@ from OWNd.connection import (
     RECONNECT_PAUSE_FATAL,
     _FATAL_NEGOTIATION_ERRORS,
 )
+from OWNd.exceptions import (
+    OWNConnectionError,
+    OWNTimeoutError,
+    is_os_timeout_error,
+)
+from OWNd.transport.serial import AsyncSerialTransport
 
 
 class FakeWriter:
@@ -368,3 +375,243 @@ class TestConnectionFaults:
         result = await session._negotiate_exchange()
         assert result.get("Success") is False
         assert result.get("Message") == "negotiation_error"
+
+    def test_is_os_timeout_error_classification(self) -> None:
+        assert is_os_timeout_error(TimeoutError()) is False
+        assert is_os_timeout_error(TimeoutError("deadline")) is False
+        assert (
+            is_os_timeout_error(
+                TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+            )
+            is True
+        )
+        win_timeout = TimeoutError("WSAETIMEDOUT")
+        setattr(win_timeout, "winerror", 10060)
+        assert is_os_timeout_error(win_timeout) is True
+        assert is_os_timeout_error(OSError(errno.ECONNRESET, "reset")) is False
+        assert is_os_timeout_error(ValueError("bad")) is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inactivity_timeout", [None, 3900.0])
+    async def test_event_get_next_os_etimedout_treated_as_socket_drop(
+        self, inactivity_timeout: float | None
+    ) -> None:
+        """OS kernel TCP keepalive ETIMEDOUT must never log 'No bus traffic for Nones'."""
+        session, _ = make_fault_session(OWNEventSession)
+        assert isinstance(session, OWNEventSession)
+        session._inactivity_timeout = inactivity_timeout
+        logger = MagicMock()
+        session._logger = logger
+
+        reader = MagicMock()
+        reader.readuntil = AsyncMock(
+            side_effect=TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+        )
+        session._stream_reader = reader
+
+        with patch.object(
+            session,
+            "_reconnect_and_check_auth",
+            new=AsyncMock(return_value={"Success": True}),
+        ) as mock_reconnect:
+            res = await session.get_next()
+
+        assert res is None
+        mock_reconnect.assert_awaited_once()
+        assert len(session._recent_drops) == 1
+        assert not any(
+            "No bus traffic" in str(call) for call in logger.warning.call_args_list
+        )
+        assert any(
+            "Event connection lost, reconnecting..." in str(call)
+            for call in logger.debug.call_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_command_send_os_etimedout_retries_idempotent_and_reports_connection_lost(
+        self,
+    ) -> None:
+        """OS ETIMEDOUT on a dead command socket retries status queries and raises OWNConnectionError on commands."""
+        # 1. Idempotent status request (*#1*21##) reconnects and succeeds on attempt 2
+        session, writer1 = make_fault_session(OWNCommandSession)
+        assert isinstance(session, OWNCommandSession)
+        state_changes: list[bool] = []
+        session._on_state_change = state_changes.append
+        session._connected = True
+
+        os_timeout = TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+        writer2 = FakeWriter()
+
+        async def fake_connect() -> dict[str, object]:
+            session._stream_reader = asyncio.StreamReader()
+            session._stream_writer = writer2  # type: ignore[assignment]
+            return {"Success": True}
+
+        session._read_command_response = AsyncMock(
+            side_effect=[os_timeout, (OWNSignaling("*#*1##"), [])]
+        )
+        with patch.object(session, "connect", new=AsyncMock(side_effect=fake_connect)):
+            result = await session.send(
+                "*#1*21##", is_status_request=True, raise_on_error=True
+            )
+        assert result is True
+        assert writer1.closed is True
+        assert state_changes == []
+
+        # 2. Non-idempotent command (*1*1*21##) reports connection_lost, not command_timeout
+        session2, _ = make_fault_session(OWNCommandSession)
+        assert isinstance(session2, OWNCommandSession)
+        session2._read_command_response = AsyncMock(side_effect=os_timeout)
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await session2.send("*1*1*21##", raise_on_error=True)
+        assert not isinstance(exc_info.value, OWNTimeoutError)
+        assert exc_info.value.reason == "connection_lost"
+
+    @pytest.mark.asyncio
+    async def test_session_connect_negotiate_and_test_connection_os_etimedout(
+        self,
+    ) -> None:
+        """OS ETIMEDOUT during dial, negotiation, and test_connection maps to network/connection error."""
+        os_timeout = TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+
+        # 1. connect(): OS ETIMEDOUT raised during _negotiate_exchange propagates through _negotiate
+        session, writer = make_fault_session()
+        logger = MagicMock()
+        session._logger = logger
+        session._read_frame = AsyncMock(side_effect=os_timeout)
+        with (
+            patch(
+                "asyncio.open_connection",
+                new=AsyncMock(return_value=(MagicMock(), writer)),
+            ),
+            patch("asyncio.sleep", new=AsyncMock()),
+            patch("OWNd.connection.session.MAX_CONNECT_ATTEMPTS", 1),
+        ):
+            with pytest.raises(OWNConnectionError) as exc_info:
+                await session.connect(raise_on_error=True)
+        assert not isinstance(exc_info.value, OWNTimeoutError)
+        assert exc_info.value.reason == "network_error"
+        assert not any(
+            "Timed out negotiating" in str(call)
+            for call in logger.error.call_args_list
+        )
+
+        # 2. test_connection(): OS ETIMEDOUT during negotiation yields OWNConnectionError (not OWNTimeoutError)
+        probe_session, probe_writer = make_fault_session()
+        probe_session._read_frame = AsyncMock(side_effect=os_timeout)
+        with patch(
+            "asyncio.open_connection",
+            new=AsyncMock(return_value=(MagicMock(), probe_writer)),
+        ):
+            with pytest.raises(OWNConnectionError) as probe_exc:
+                await probe_session.test_connection(raise_on_error=True)
+        assert not isinstance(probe_exc.value, OWNTimeoutError)
+        assert probe_exc.value.reason == "connection_error"
+
+    @pytest.mark.asyncio
+    async def test_serial_send_os_etimedout_maps_to_connection_lost(self) -> None:
+        """OS ETIMEDOUT during serial drain() maps to OWNConnectionError(reason='connection_lost')."""
+        transport = AsyncSerialTransport("/dev/null")
+        transport._connected = True
+        writer = MagicMock()
+        writer.drain = AsyncMock(
+            side_effect=TimeoutError(errno.ETIMEDOUT, "Serial write timed out")
+        )
+        transport._writer = writer
+
+        assert await transport.send("*1*1*11##") is None
+        assert isinstance(transport.last_error, OWNConnectionError)
+        assert not isinstance(transport.last_error, OWNTimeoutError)
+        assert transport.last_error.reason == "connection_lost"
+
+        with pytest.raises(OWNConnectionError) as exc_info:
+            await transport.send("*1*1*11##", raise_on_error=True)
+        assert not isinstance(exc_info.value, OWNTimeoutError)
+        assert exc_info.value.reason == "connection_lost"
+
+    @pytest.mark.asyncio
+    async def test_event_get_next_bare_timeout_when_inactivity_disabled_never_logs_nones(
+        self,
+    ) -> None:
+        """Even a bare TimeoutError() with inactivity_timeout=None must never log 'No bus traffic for Nones'."""
+        session, _ = make_fault_session(OWNEventSession)
+        assert isinstance(session, OWNEventSession)
+        session._inactivity_timeout = None
+        logger = MagicMock()
+        session._logger = logger
+
+        reader = MagicMock()
+        reader.readuntil = AsyncMock(side_effect=TimeoutError())
+        session._stream_reader = reader
+
+        with patch.object(
+            session,
+            "_reconnect_and_check_auth",
+            new=AsyncMock(return_value={"Success": True}),
+        ) as mock_reconnect:
+            res = await session.get_next()
+
+        assert res is None
+        mock_reconnect.assert_awaited_once()
+        assert len(session._recent_drops) == 1
+        assert not any(
+            "No bus traffic" in str(call) for call in logger.warning.call_args_list
+        )
+
+    @pytest.mark.asyncio
+    async def test_command_send_os_etimedout_before_write_retries_non_idempotent_command(
+        self,
+    ) -> None:
+        """When writer.write fails before written=True, a non-idempotent command retries once without flapping."""
+        session, writer1 = make_fault_session(OWNCommandSession)
+        assert isinstance(session, OWNCommandSession)
+        state_changes: list[bool] = []
+        session._on_state_change = state_changes.append
+        session._connected = True
+
+        os_timeout = TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+        writer1.write = MagicMock(side_effect=os_timeout)  # type: ignore[method-assign]
+        writer2 = FakeWriter()
+
+        async def fake_connect() -> dict[str, object]:
+            session._stream_reader = asyncio.StreamReader()
+            session._stream_writer = writer2  # type: ignore[assignment]
+            return {"Success": True}
+
+        session._read_command_response = AsyncMock(
+            return_value=(OWNSignaling("*#*1##"), [])
+        )
+        with patch.object(session, "connect", new=AsyncMock(side_effect=fake_connect)):
+            result = await session.send("*1*1*21##", raise_on_error=True)
+
+        assert result is True
+        assert writer1.closed is True
+        assert writer2.written == [b"*1*1*21##"]
+        assert state_changes == []
+
+    @pytest.mark.asyncio
+    async def test_negotiate_deadline_expiration_with_os_etimedout_returns_negotiation_timeout(
+        self,
+    ) -> None:
+        """When NEGOTIATION_TOTAL_TIMEOUT expires concurrently with OS ETIMEDOUT, _negotiate reports negotiation_timeout."""
+        session, _ = make_fault_session()
+
+        async def os_timeout_at_deadline() -> dict[str, object]:
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                raise TimeoutError(
+                    errno.ETIMEDOUT, "Connection timed out"
+                ) from None
+
+        with (
+            patch("OWNd.connection.session.NEGOTIATION_TOTAL_TIMEOUT", 0.005),
+            patch.object(
+                session,
+                "_negotiate_exchange",
+                new=AsyncMock(side_effect=os_timeout_at_deadline),
+            ),
+        ):
+            result = await session._negotiate()
+
+        assert result == {"Success": False, "Message": "negotiation_timeout"}
