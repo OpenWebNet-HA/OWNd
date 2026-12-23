@@ -4,6 +4,8 @@ All notable changes to `OWNd` are documented in this file.
 
 ## [Unreleased]
 
+- *(Staging `v2.1.2` patch release pull requests on `chore/release-2.1.2` — to be finalized before merging to `master` and cutting tag `v2.1.2`.)*
+
 ## [2.1.1] - 2026-12-22
 
 Stable `2.1.1` release promoting `2.1.1b1` (`#203`) with bounded `WHO = 2` `DIMENSION 10` end-stop drift clamping and MyHOME conformance CI hardening (`#205`) since `2.1.0`:
