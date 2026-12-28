@@ -25,6 +25,7 @@ from ..exceptions import (
     OWNNackError,
     OWNProtocolError,
     OWNTimeoutError,
+    is_os_timeout_error,
 )
 from ..message import OWNGatewayCommand, OWNGatewayEvent, OWNMessage, OWNSignaling
 from ..message.base import OWNEvent, _has_zigbee_context, _is_valid_outbound_frame
@@ -1112,32 +1113,29 @@ class AsyncSerialTransport(OWNTransport):
                             raise err
                         return None
 
-                except TimeoutError as error:
-                    self._log_unterminated_rx_buffer()
-                    self._logger.warning(
-                        "%s Timed out waiting for serial response to `%s`.",
-                        self.log_id,
-                        safe_text,
-                    )
-                    err = OWNTimeoutError(
-                        f"Timed out waiting for serial response to `{safe_text}`",
-                        reason="command_timeout",
-                    )
-                    self._last_error = err
-                    if raise_on_error:
-                        raise err from error
-                    return None
                 except (OSError, _serial_exception_type()) as error:
-                    self._logger.warning(
-                        "%s Serial write failed for `%s`: %s",
-                        self.log_id,
-                        safe_text,
-                        error,
-                    )
-                    err = OWNConnectionError(
-                        f"Serial write failed for `{safe_text}` ({error})",
-                        reason="connection_lost",
-                    )
+                    if isinstance(error, TimeoutError) and not is_os_timeout_error(error):
+                        self._log_unterminated_rx_buffer()
+                        self._logger.warning(
+                            "%s Timed out waiting for serial response to `%s`.",
+                            self.log_id,
+                            safe_text,
+                        )
+                        err = OWNTimeoutError(
+                            f"Timed out waiting for serial response to `{safe_text}`",
+                            reason="command_timeout",
+                        )
+                    else:
+                        self._logger.warning(
+                            "%s Serial write failed for `%s`: %s",
+                            self.log_id,
+                            safe_text,
+                            error,
+                        )
+                        err = OWNConnectionError(
+                            f"Serial write failed for `{safe_text}` ({error})",
+                            reason="connection_lost",
+                        )
                     self._last_error = err
                     if raise_on_error:
                         raise err from error

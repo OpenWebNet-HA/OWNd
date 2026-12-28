@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import MagicMock
+
 import pytest
 
+from OWNd.connection import OWNCommandSession, OWNGateway
+from OWNd.exceptions import OWNProtocolError
 from OWNd.message import (
     BROADCAST_WHERE,
     END_ALL_CALLS,
@@ -30,7 +35,9 @@ from OWNd.message import (
     OWNLockCommand,
     OWNLockEvent,
     OWNMessage,
+    parse_who8_pe_underflow,
 )
+from OWNd.transport.serial import AsyncSerialTransport
 
 
 def test_door_entry_event_incoming_call() -> None:
@@ -483,3 +490,229 @@ def test_message_registry_parsing() -> None:
     # Aliases
     assert OWNIntercomEvent is OWNLockEvent
     assert OWNIntercomCommand is OWNLockCommand
+
+
+def test_parse_who8_pe_underflow_helper() -> None:
+    assert parse_who8_pe_underflow(None) is None
+    assert parse_who8_pe_underflow("20") is None
+    assert parse_who8_pe_underflow("11") is None
+    assert parse_who8_pe_underflow("2-0") is None
+    assert parse_who8_pe_underflow("2-01") is None
+    assert parse_who8_pe_underflow("2--1") is None
+    assert parse_who8_pe_underflow("2-4001") is None
+    assert parse_who8_pe_underflow("2-4000\n") is None
+    assert parse_who8_pe_underflow("2-4000") == 0
+    assert parse_who8_pe_underflow("2-3989") == 11
+    assert parse_who8_pe_underflow("2-1000") == 3000
+    assert parse_who8_pe_underflow("2-1") == 3999
+
+
+def test_who8_bt_vct_pe_underflow_events_and_riser_flags() -> None:
+    # Live MH200 power-outage capture: *8*9#1#2*2-4000##
+    ev_notif = OWNMessage.parse("*8*9#1#2*2-4000##")
+    assert isinstance(ev_notif, OWNIntercomEvent)
+    assert ev_notif.is_valid is True
+    assert ev_notif.is_event is True
+    assert str(ev_notif) == "*8*9#1#2*2-4000##"
+    assert ev_notif.who == 8
+    assert ev_notif.what == 9
+    assert ev_notif.what_param == ["1", "2"]
+    assert ev_notif.where == "2-4000"
+    assert ev_notif.where_param == []
+    assert ev_notif.message_type == MESSAGE_TYPE_SESSION
+    assert ev_notif.session_action == "caller_notification"
+    assert ev_notif.call_kind == KIND_PE1
+    assert ev_notif.multimedia_type == MMTYPE_AUDIO
+    assert ev_notif.caller == "2-4000"
+    assert ev_notif.is_riser is False
+    assert ev_notif.is_pe_underflow is True
+    assert ev_notif.caller_scs_address == 0
+    assert ev_notif.is_call is False
+    assert ev_notif.is_incoming_call is False
+    assert (
+        ev_notif.human_readable_log
+        == "Caller notification: 2-4000 (bt_vct PE underflow -> raw SCS address 0)."
+    )
+
+    # Riser (#2 montante) variant of WHAT 9 PE underflow: *8*9#1#2*2-4000#2##
+    ev_notif_riser = OWNMessage.parse("*8*9#1#2*2-4000#2##")
+    assert isinstance(ev_notif_riser, OWNIntercomEvent)
+    assert str(ev_notif_riser) == "*8*9#1#2*2-4000#2##"
+    assert ev_notif_riser.where == "2-4000"
+    assert ev_notif_riser.where_param == ["2"]
+    assert ev_notif_riser.is_riser is True
+    assert ev_notif_riser.is_pe_underflow is True
+    assert ev_notif_riser.caller_scs_address == 0
+
+    # Normal non-underflow caller notification has is_pe_underflow=False, caller_scs_address=None
+    ev_normal = OWNMessage.parse("*8*9#1#4*20#2##")
+    assert isinstance(ev_normal, OWNIntercomEvent)
+    assert ev_normal.is_riser is True
+    assert ev_normal.is_pe_underflow is False
+    assert ev_normal.caller_scs_address is None
+
+    # Gen 1b WHAT 1 call start with PE-underflow caller in what_param[2] (with and without #2 riser)
+    ev_call_gen1b = OWNMessage.parse("*8*1#1#2#2-4000*10##")
+    assert isinstance(ev_call_gen1b, OWNIntercomEvent)
+    assert str(ev_call_gen1b) == "*8*1#1#2#2-4000*10##"
+    assert ev_call_gen1b.message_type == MESSAGE_TYPE_CALL
+    assert ev_call_gen1b.what == 1
+    assert ev_call_gen1b.what_param == ["1", "2", "2-4000"]
+    assert ev_call_gen1b.where == "10"
+    assert ev_call_gen1b.caller == "2-4000"
+    assert ev_call_gen1b.callee == "10"
+    assert ev_call_gen1b.is_riser is False
+    assert ev_call_gen1b.is_pe_underflow is True
+    assert ev_call_gen1b.caller_scs_address == 0
+    assert ev_call_gen1b.is_call is True
+    # Fail-closed: raw SCS address 0x000 is outside 4000..4095 entrance-panel space
+    assert ev_call_gen1b.is_incoming_call is False
+    assert (
+        ev_call_gen1b.human_readable_log
+        == "Intercom call from 2-4000 to 10 (kind 1, mm 2; bt_vct PE underflow -> raw SCS address 0)."
+    )
+
+    ev_call_gen1b_riser = OWNMessage.parse("*8*1#1#2#2-3989#2*11##")
+    assert isinstance(ev_call_gen1b_riser, OWNIntercomEvent)
+    assert ev_call_gen1b_riser.is_riser is True
+    assert ev_call_gen1b_riser.is_pe_underflow is True
+    assert ev_call_gen1b_riser.caller_scs_address == 11
+    assert ev_call_gen1b_riser.is_incoming_call is False
+
+    # Defensive WHAT 1 WHERE underflow variant without caller param
+    ev_call_where = OWNMessage.parse("*8*1#1#2*2-4000##")
+    assert isinstance(ev_call_where, OWNIntercomEvent)
+    assert ev_call_where.caller is None
+    assert ev_call_where.callee == "2-4000"
+    assert ev_call_where.is_pe_underflow is True
+    assert ev_call_where.caller_scs_address == 0
+    assert ev_call_where.is_incoming_call is False
+    assert (
+        ev_call_where.human_readable_log
+        == "Intercom call to 2-4000 (kind 1, mm 2; bt_vct PE underflow -> raw SCS address 0)."
+    )
+
+    # Empirical MH202_010024 20-byte sprintf buffer overflow into int32 pe_addr on WHAT 9
+    for overflow_frame, expected_where, expected_riser in (
+        ("*8*9#1#2*2-4096##", "2-4096", False),
+        ("*8*9#1#2*2-65501##", "2-65501", False),
+        ("*8*9#1#2*2-16768221##", "2-16768221", False),
+        ("*8*9#1#2*2-16768221#2##", "2-16768221", True),
+        ("*8*9#1#2*2-2147483648##", "2-2147483648", False),
+    ):
+        ev_ovf = OWNMessage.parse(overflow_frame)
+        assert isinstance(ev_ovf, OWNIntercomEvent)
+        assert str(ev_ovf) == overflow_frame
+        assert ev_ovf.who == 8
+        assert ev_ovf.what == 9
+        assert ev_ovf.where == expected_where
+        assert ev_ovf.caller == expected_where
+        assert ev_ovf.is_riser is expected_riser
+        assert ev_ovf.is_pe_underflow is True
+        assert ev_ovf.caller_scs_address is None
+        assert ev_ovf.is_incoming_call is False
+        assert (
+            ev_ovf.human_readable_log
+            == f"Caller notification: {expected_where} (bt_vct PE underflow / pe_addr overflow)."
+        )
+
+    # Empirical Gen 1b WHAT 1 full 12-bit callee addresses 14000..14095 (0xFA0..0xFFF)
+    for callee_frame, expected_callee, expected_riser in (
+        ("*8*1#1#2#2-4000*14000##", "14000", False),
+        ("*8*1#1#2#2-4000*14095##", "14095", False),
+        ("*8*1#1#2#2-4000#2*14000##", "14000", True),
+        ("*8*1#1#2#2-4000#2*14095##", "14095", True),
+    ):
+        ev_callee = OWNMessage.parse(callee_frame)
+        assert isinstance(ev_callee, OWNIntercomEvent)
+        assert str(ev_callee) == callee_frame
+        assert ev_callee.callee == expected_callee
+        assert ev_callee.is_riser is expected_riser
+        assert ev_callee.is_pe_underflow is True
+        assert ev_callee.caller_scs_address == 0
+        assert ev_callee.is_incoming_call is False
+
+    # F453/MH200N buf[20] overflow into call_kind/mm_type on WHAT 9
+    ev_f453 = OWNMessage.parse("*8*9#590952761#35*2-4000#2##")
+    assert isinstance(ev_f453, OWNIntercomEvent)
+    assert ev_f453.call_kind == 590952761
+    assert ev_f453.multimedia_type == 35
+    assert ev_f453.is_riser is True
+    assert ev_f453.is_pe_underflow is True
+    assert ev_f453.caller_scs_address == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_frame",
+    [
+        "*8*9#1#2*2-0##",
+        "*8*9#1#2*2-01##",
+        "*8*9#1#2*2--1##",
+        "*8*9#1#2*2-2147483649##",
+        "*8*9#1#2*2-9999999999##",
+        "*8*9#1#2*2-4000##\n",
+        "*8*9#1#2*1-4000##",
+        "*8*9#1#2*2-4000#3##",
+        "*8*19*2-4000##",
+        "*8*1#1#2*2-4001##",
+        "*8*1#1#2#2--1*10##",
+        "*8*1#1#2#2-4001*10##",
+        "*8*1#1#2#2-4000*10##\n",
+        "*8*1#1#2#2-4000*20##",
+        "*8*1#1#2#2-4000*14096##",
+        "*6*10*2-4000##",
+        "*1*1*2-4000##",
+    ],
+)
+def test_who8_pe_underflow_grammar_is_strictly_scoped(invalid_frame: str) -> None:
+    assert OWNMessage.parse(invalid_frame) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "*8*9#1#2*2-4000##",
+        "*8*9#1#2*2-4000#2##",
+        "*8*9#1#2*2-4096##",
+        "*8*9#1#2*2-16768221#2##",
+        "*8*1#1#2#2-4000*10##",
+        "*8*1#1#2#2-4000*14000##",
+        "*8*1#1#2*2-4000##",
+    ],
+)
+async def test_who8_pe_underflow_is_receive_only_and_refused_outbound(
+    frame: str,
+) -> None:
+    event = OWNMessage.parse(frame)
+    assert isinstance(event, OWNIntercomEvent) and event.is_valid is True
+
+    cmd = OWNCommand.parse(frame)
+    assert isinstance(cmd, OWNIntercomCommand) and cmd.is_valid is False
+
+    # Refused on both TCP OWNCommandSession and AsyncSerialTransport
+    gateway = OWNGateway({"address": "192.0.2.1", "port": 20000})
+    tcp_writer = MagicMock()
+    tcp_writer.write = MagicMock()
+    tcp_session = OWNCommandSession(gateway=gateway)
+    tcp_session._stream_reader = asyncio.StreamReader()
+    tcp_session._stream_writer = tcp_writer
+
+    serial_writer = MagicMock()
+    serial_writer.write = MagicMock()
+    serial_transport = AsyncSerialTransport("/dev/null")
+    serial_transport._connected = True
+    serial_transport._writer = serial_writer
+
+    for sender, writer in (
+        (tcp_session, tcp_writer),
+        (serial_transport, serial_writer),
+    ):
+        for payload in (frame, event):
+            assert await sender.send(payload) is None
+            assert isinstance(sender.last_error, OWNProtocolError)
+            assert sender.last_error.reason == "invalid_frame"
+            with pytest.raises(OWNProtocolError) as exc_info:
+                await sender.send(payload, raise_on_error=True)
+            assert exc_info.value.reason == "invalid_frame"
+            writer.write.assert_not_called()

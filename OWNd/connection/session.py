@@ -31,6 +31,7 @@ from ..exceptions import (
     OWNNackError,
     OWNProtocolError,
     OWNTimeoutError,
+    is_os_timeout_error,
 )
 from ..message import OWNMessage, OWNSignaling
 from ..profiles import GatewayProfile, get_gateway_profile
@@ -503,7 +504,7 @@ class OWNSession:
                         f"Negotiation timed out ({error})",
                         reason="connection_error",
                     )
-                    if isinstance(error, TimeoutError)
+                    if isinstance(error, TimeoutError) and not is_os_timeout_error(error)
                     else OWNConnectionError(
                         f"Negotiation failed ({error})",
                         reason="connection_error",
@@ -678,21 +679,22 @@ class OWNSession:
                 last_attempt_error = OWNConnectionError(
                     "Connection refused", reason="connection_refused"
                 )
-            except TimeoutError:
-                reason, wait = (
-                    f"connect timed out ({CONNECT_TIMEOUT}s)",
-                    max(1, retry_count * 2),
-                )
-                last_attempt_error = OWNTimeoutError(
-                    f"Connect timed out ({CONNECT_TIMEOUT}s)",
-                    reason="connect_timeout",
-                )
             except OSError as error:
-                # Host unreachable, no route, DNS failure, etc.
-                reason, wait = f"network error ({error})", max(1, retry_count * 2)
-                last_attempt_error = OWNConnectionError(
-                    f"Network error ({error})", reason="network_error"
-                )
+                if isinstance(error, TimeoutError) and not is_os_timeout_error(error):
+                    reason, wait = (
+                        f"connect timed out ({CONNECT_TIMEOUT}s)",
+                        max(1, retry_count * 2),
+                    )
+                    last_attempt_error = OWNTimeoutError(
+                        f"Connect timed out ({CONNECT_TIMEOUT}s)",
+                        reason="connect_timeout",
+                    )
+                else:
+                    # Host unreachable, no route, DNS failure, OS TCP ETIMEDOUT, etc.
+                    reason, wait = f"network error ({error})", max(1, retry_count * 2)
+                    last_attempt_error = OWNConnectionError(
+                        f"Network error ({error})", reason="network_error"
+                    )
 
             retry_count += 1
             # A failed attempt can leave a half-open socket behind (e.g. TCP
@@ -825,9 +827,11 @@ class OWNSession:
     async def _negotiate(self) -> dict[str, Any]:
         """Negotiate one session within an absolute deadline."""
         try:
-            async with asyncio.timeout(NEGOTIATION_TOTAL_TIMEOUT):
+            async with asyncio.timeout(NEGOTIATION_TOTAL_TIMEOUT) as deadline:
                 return await self._negotiate_exchange()
-        except TimeoutError:
+        except TimeoutError as error:
+            if is_os_timeout_error(error) and not deadline.expired():
+                raise
             self._logger.error(
                 "%s Timed out negotiating %s session after %ss.",
                 self._log_id,
@@ -1099,7 +1103,9 @@ class OWNSession:
                     self._log_id,
                     resulting_message,
                 )
-        except TimeoutError:
+        except TimeoutError as exc:
+            if is_os_timeout_error(exc):
+                raise
             error = True
             error_message = "negotiation_timeout"
             self._logger.error(

@@ -30,6 +30,7 @@ from ..exceptions import (
     OWNNackError,
     OWNProtocolError,
     OWNTimeoutError,
+    is_os_timeout_error,
 )
 from ..message import (
     OWNMessage,
@@ -818,28 +819,28 @@ class OWNCommandSession(OWNSession):
                 raise
             except OWNError:
                 raise
-            except TimeoutError as error:
-                await self.close()
-                err = OWNTimeoutError(
-                    f"Timed out awaiting the complete response for `{frame}`",
-                    reason="command_timeout",
-                )
-                self._last_error = err
-                self._logger.warning(
-                    "%s Timed out awaiting the complete response for `%s`; "
-                    "command session closed.",
-                    self._log_id,
-                    message,
-                )
-                if raise_on_error:
-                    raise err from error
-                return None
             except (
                 ConnectionResetError,
                 asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError,
                 OSError,
             ) as error:
+                if isinstance(error, TimeoutError) and not is_os_timeout_error(error):
+                    await self.close()
+                    err = OWNTimeoutError(
+                        f"Timed out awaiting the complete response for `{frame}`",
+                        reason="command_timeout",
+                    )
+                    self._last_error = err
+                    self._logger.warning(
+                        "%s Timed out awaiting the complete response for `%s`; "
+                        "command session closed.",
+                        self._log_id,
+                        message,
+                    )
+                    if raise_on_error:
+                        raise err from error
+                    return None
                 # Release the broken socket without deciding the connected
                 # state yet: a retry that succeeds is an internal recycle and
                 # must not flap the consumer (offline, then online again).
