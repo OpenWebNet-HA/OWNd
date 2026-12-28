@@ -11,15 +11,15 @@ Patch release fixing OS socket/driver `ETIMEDOUT` misclassification across TCP a
 ### Added
 - **OS Socket `ETIMEDOUT` Classifier & `WHO = 8` `bt_vct` PE-Underflow Telemetry (`is_os_timeout_error`, `parse_who8_pe_underflow`, `OWNIntercomEvent`, `#208`)**:
   - Exported `is_os_timeout_error(error)` in `OWNd.exceptions` to distinguish kernel/driver `ETIMEDOUT` / `WSAETIMEDOUT` `OSError` drops (`errno` or `winerror` set) from `asyncio.timeout` / `asyncio.wait_for` protocol deadlines (`errno is None`).
-  - Exported `parse_who8_pe_underflow(token)` (`2-1..2-4000` → raw 12-bit SCS address `3999..0`) and added `is_riser`, `is_pe_underflow`, and `caller_scs_address` properties on `OWNIntercomEvent` (`OWNDoorEntryEvent`).
+  - Exported `parse_who8_pe_underflow(token)` (`2-1..2-4000` → raw 12-bit SCS address `3999..0`) and added `is_riser`, `is_pe_underflow`, and `caller_scs_address` properties on `OWNIntercomEvent` (`OWNd.message.door_entry`).
   - Expanded the Golden Conformance Corpus from `482` to `487` fixtures with 5 live-plant (`MH200`) and QEMU Firmware-Oracle (`MH200`, `H4684`, `F453`, `F453AV`, `MH200N`, `MH202`) `WHO = 8` `bt_vct` PE-underflow/overflow captures (`tests/golden/frames/who08_intercom.yaml`).
 
 ### Fixed
 - **OS `ETIMEDOUT` Routing Across Session & Serial Boundaries (`OWNEventSession`, `OWNCommandSession`, `OWNSession`, `AsyncSerialTransport`, `#208`, fixes `#209`)**:
   - Guarded `OWNEventSession.get_next()` (`self._inactivity_timeout is not None and not is_os_timeout_error(error)`) so kernel keepalive `ETIMEDOUT` drops and `inactivity_timeout=None` sessions route to the `OSError` drop handler (`DEBUG` + `_recent_drops` burst escalation) without logging `"No bus traffic for Nones"`.
   - Routed OS `ETIMEDOUT` in `OWNCommandSession._locked_send()` to the transport-loss recycle path (preserving single auto-reconnect retry on idempotent queries and unwritten commands without `on_state_change(False)` flapping, while failing closed with `OWNConnectionError(reason="connection_lost")` after non-idempotent writes), and mapped OS `ETIMEDOUT` across `OWNSession._negotiate_exchange()`, `_negotiate()`, `connect()`, `test_connection()`, and `AsyncSerialTransport.send()` to transport/connection errors rather than protocol deadlines.
-- **Fail-Closed Receive-Only `WHO = 8` `bt_vct` PE-Underflow & `MH202` `pe_addr` Overflow Parsing (`OWNMessage`, `OWNDoorEntryEvent`, `#208`, fixes `#209`)**:
-  - Added receive-only grammar patterns in `OWNMessage` for legacy Gen 1a/1b `bt_vct` signed PE-underflow events (`WHAT 9` `2-<1..2147483648>[#2]` including `MH202` 20-byte `WHAT 1` buffer overflow into `int32 pe_addr`, and `WHAT 1` `2-<1..4000>[#2]` with Gen 1b `10..14095` 12-bit SCS callees), enforcing `is_incoming_call = False` when `is_pe_underflow` is `True`, annotating `human_readable_log`, and rejecting outbound transmission on both TCP and serial boundaries with `OWNProtocolError(reason="invalid_frame")`.
+- **Fail-Closed Receive-Only `WHO = 8` `bt_vct` PE-Underflow & `MH202` `pe_addr` Overflow Parsing (`OWNMessage`, `OWNIntercomEvent`, `#208`, fixes `#209`)**:
+  - Added receive-only grammar patterns in `OWNMessage` for legacy Gen 1a/1b `bt_vct` signed PE-underflow events (`WHAT 9` `2-<1..2147483648>[#2]` including `MH202` 20-byte `WHAT 1` buffer overflow into `int32 pe_addr`, and `WHAT 1` `2-<1..4000>[#2]` with Gen 1b `1<0..4095>` 12-bit SCS callees), enforcing `is_incoming_call = False` when `is_pe_underflow` is `True`, annotating `human_readable_log`, and rejecting outbound transmission on both TCP and serial boundaries with `OWNProtocolError(reason="invalid_frame")`.
 
 ## [2.1.1] - 2026-12-22
 
